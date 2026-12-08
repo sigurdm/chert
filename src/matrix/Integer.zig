@@ -187,16 +187,229 @@ pub const Integer = struct {
 
     pub fn mul(self: *const Integer, alloc: Allocator, other: *const Integer) Error!Integer {
         if (self.cols != other.rows) return error.DimensionMismatch;
-        var out = try initZero(alloc, self.rows, other.cols);
+        const m = self.rows;
+        const k_len = self.cols;
+        const n = other.cols;
+        var out = try initZero(alloc, m, n);
         errdefer out.deinit(alloc);
-        for (0..self.rows) |i| {
-            for (0..self.cols) |k| {
-                const aik = &self.data[i * self.cols + k];
+        if (m == 0 or k_len == 0 or n == 0) return out;
+
+        // Scan entry bit-lengths once to dispatch to i128 dot product or multi-mod CRT.
+        var all_small = true;
+        var max_a_bits: usize = 0;
+        for (self.data) |*v| {
+            if (!v.isSmall()) all_small = false;
+            const bl = v.bitLen();
+            if (bl > max_a_bits) max_a_bits = bl;
+        }
+        var max_b_bits: usize = 0;
+        for (other.data) |*v| {
+            if (!v.isSmall()) all_small = false;
+            const bl = v.bitLen();
+            if (bl > max_b_bits) max_b_bits = bl;
+        }
+        if (max_a_bits == 0 or max_b_bits == 0) return out;
+
+        const k_bits: usize = if (k_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, k_len - 1))));
+
+        // Fast Path 1A: 100%-exact 4-wide IEEE-754 f64 FMA GEMM when all partial sums < 2^52 < 2^53.
+        if (all_small and max_a_bits + max_b_bits + k_bits <= 52 and m * k_len * n >= 128) {
+            const Vec4 = @Vector(4, f64);
+            const n_pad = (n + 3) & ~@as(usize, 3);
+            const a_f = try alloc.alloc(f64, m * k_len);
+            defer alloc.free(a_f);
+            for (self.data, 0..) |v, idx| a_f[idx] = @floatFromInt(v.smallVal());
+
+            const b_f = try alloc.alloc(f64, k_len * n_pad);
+            defer alloc.free(b_f);
+            for (0..k_len) |k| {
+                const src = other.data[k * n .. (k + 1) * n];
+                const dst = b_f[k * n_pad .. (k + 1) * n_pad];
+                for (0..n) |j| dst[j] = @floatFromInt(src[j].smallVal());
+                for (n..n_pad) |j| dst[j] = 0.0;
+            }
+
+            const acc_rows = try alloc.alloc(f64, 4 * n_pad);
+            defer alloc.free(acc_rows);
+
+            var i: usize = 0;
+            while (i + 4 <= m) : (i += 4) {
+                @memset(acc_rows, 0.0);
+                const r0 = acc_rows[0..n_pad];
+                const r1 = acc_rows[n_pad .. 2 * n_pad];
+                const r2 = acc_rows[2 * n_pad .. 3 * n_pad];
+                const r3 = acc_rows[3 * n_pad .. 4 * n_pad];
+                for (0..k_len) |k| {
+                    const a0: Vec4 = @splat(a_f[(i + 0) * k_len + k]);
+                    const a1: Vec4 = @splat(a_f[(i + 1) * k_len + k]);
+                    const a2: Vec4 = @splat(a_f[(i + 2) * k_len + k]);
+                    const a3: Vec4 = @splat(a_f[(i + 3) * k_len + k]);
+                    const brow = b_f[k * n_pad .. (k + 1) * n_pad];
+                    var j: usize = 0;
+                    while (j < n_pad) : (j += 4) {
+                        const bv: Vec4 = brow[j..][0..4].*;
+                        r0[j..][0..4].* = @mulAdd(Vec4, a0, bv, r0[j..][0..4].*);
+                        r1[j..][0..4].* = @mulAdd(Vec4, a1, bv, r1[j..][0..4].*);
+                        r2[j..][0..4].* = @mulAdd(Vec4, a2, bv, r2[j..][0..4].*);
+                        r3[j..][0..4].* = @mulAdd(Vec4, a3, bv, r3[j..][0..4].*);
+                    }
+                }
+                for (0..4) |dr| {
+                    const acc_r = acc_rows[dr * n_pad .. dr * n_pad + n];
+                    const dst_r = out.data[(i + dr) * n .. (i + dr + 1) * n];
+                    for (0..n) |j| {
+                        const v_i64: i64 = @intFromFloat(acc_r[j]);
+                        if (v_i64 != 0) dst_r[j] = try IntegerCoeff.initI64(alloc, v_i64);
+                    }
+                }
+            }
+            while (i < m) : (i += 1) {
+                const r0 = acc_rows[0..n_pad];
+                @memset(r0, 0.0);
+                for (0..k_len) |k| {
+                    const a0: Vec4 = @splat(a_f[i * k_len + k]);
+                    const brow = b_f[k * n_pad .. (k + 1) * n_pad];
+                    var j: usize = 0;
+                    while (j < n_pad) : (j += 4) {
+                        const bv: Vec4 = brow[j..][0..4].*;
+                        r0[j..][0..4].* = @mulAdd(Vec4, a0, bv, r0[j..][0..4].*);
+                    }
+                }
+                const dst_r = out.data[i * n .. (i + 1) * n];
+                for (0..n) |j| {
+                    const v_i64: i64 = @intFromFloat(r0[j]);
+                    if (v_i64 != 0) dst_r[j] = try IntegerCoeff.initI64(alloc, v_i64);
+                }
+            }
+            return out;
+        }
+
+        // Fast Path 1B: inline i64 / i128 transposed-B 4-way unrolled dot product.
+        if (all_small and max_a_bits + max_b_bits + k_bits <= 125) {
+            const a_s = try alloc.alloc(i64, m * k_len);
+            defer alloc.free(a_s);
+            for (self.data, 0..) |v, idx| a_s[idx] = v.smallVal();
+
+            const bt_s = try alloc.alloc(i64, n * k_len);
+            defer alloc.free(bt_s);
+            for (0..k_len) |k| {
+                const row_b = other.data[k * n .. (k + 1) * n];
+                for (0..n) |j| bt_s[j * k_len + k] = row_b[j].smallVal();
+            }
+
+            if (max_a_bits + max_b_bits + k_bits <= 62) {
+                for (0..m) |i| {
+                    const row_a = a_s[i * k_len .. (i + 1) * k_len];
+                    const row_out = out.data[i * n .. (i + 1) * n];
+                    for (0..n) |j| {
+                        const col_b = bt_s[j * k_len .. (j + 1) * k_len];
+                        var s: usize = 0;
+                        var acc0: i64 = 0;
+                        var acc1: i64 = 0;
+                        var acc2: i64 = 0;
+                        var acc3: i64 = 0;
+                        while (s + 4 <= k_len) : (s += 4) {
+                            acc0 += row_a[s] * col_b[s];
+                            acc1 += row_a[s + 1] * col_b[s + 1];
+                            acc2 += row_a[s + 2] * col_b[s + 2];
+                            acc3 += row_a[s + 3] * col_b[s + 3];
+                        }
+                        var sum: i64 = acc0 + acc1 + acc2 + acc3;
+                        while (s < k_len) : (s += 1) sum += row_a[s] * col_b[s];
+                        if (sum != 0) row_out[j] = try IntegerCoeff.initI64(alloc, sum);
+                    }
+                }
+                return out;
+            }
+
+            for (0..m) |i| {
+                const row_a = a_s[i * k_len .. (i + 1) * k_len];
+                const row_out = out.data[i * n .. (i + 1) * n];
+                for (0..n) |j| {
+                    const col_b = bt_s[j * k_len .. (j + 1) * k_len];
+                    var s: usize = 0;
+                    var acc0: i128 = 0;
+                    var acc1: i128 = 0;
+                    var acc2: i128 = 0;
+                    var acc3: i128 = 0;
+                    while (s + 4 <= k_len) : (s += 4) {
+                        acc0 += @as(i128, row_a[s]) * @as(i128, col_b[s]);
+                        acc1 += @as(i128, row_a[s + 1]) * @as(i128, col_b[s + 1]);
+                        acc2 += @as(i128, row_a[s + 2]) * @as(i128, col_b[s + 2]);
+                        acc3 += @as(i128, row_a[s + 3]) * @as(i128, col_b[s + 3]);
+                    }
+                    var sum: i128 = acc0 + acc1 + acc2 + acc3;
+                    while (s < k_len) : (s += 1) {
+                        sum += @as(i128, row_a[s]) * @as(i128, col_b[s]);
+                    }
+                    if (sum != 0) try row_out[j].setInt(alloc, sum);
+                }
+            }
+            return out;
+        }
+
+        // Fast Path 2: multi-mod CRT via fast delayed-u128 MatMod.mul for big-int matrices.
+        if (m >= 12 and k_len >= 12 and n >= 12) {
+            const needed_bits: usize = max_a_bits + max_b_bits + k_bits + 3;
+            var a_p = try MatMod.initZero(alloc, Modulus.init(2) catch unreachable, m, k_len);
+            defer a_p.deinit(alloc);
+            var b_p = try MatMod.initZero(alloc, Modulus.init(2) catch unreachable, k_len, n);
+            defer b_p.deinit(alloc);
+
+            var m_acc = IntegerCoeff.one;
+            defer m_acc.deinit(alloc);
+            var p_iter = primes.CrtPrimeIter{};
+            var t_int = IntegerCoeff.zero;
+            defer t_int.deinit(alloc);
+
+            while (m_acc.bitLen() <= needed_bits) {
+                const p_val = p_iter.next();
+                const mod = Modulus.init(p_val) catch unreachable;
+                a_p.mod = mod;
+                b_p.mod = mod;
+                for (0..m * k_len) |idx| a_p.data[idx] = mod.fromInteger(&self.data[idx]);
+                for (0..k_len * n) |idx| b_p.data[idx] = mod.fromInteger(&other.data[idx]);
+                var c_p = a_p.mul(alloc, &b_p) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable,
+                };
+                defer c_p.deinit(alloc);
+
+                if (m_acc.isOne()) {
+                    for (0..m * n) |idx| try out.data[idx].setU64(alloc, c_p.data[idx]);
+                    try m_acc.setU64(alloc, p_val);
+                } else {
+                    const inv_m = mod.inv(mod.fromInteger(&m_acc)) catch unreachable;
+                    const inv_m_p = mod.initPrecon(inv_m);
+                    for (0..m * n) |idx| {
+                        const cur_p = mod.fromInteger(&out.data[idx]);
+                        const k_p = mod.mulPrecon(mod.sub(c_p.data[idx], cur_p), inv_m_p);
+                        if (k_p != 0) {
+                            try t_int.setU64(alloc, k_p);
+                            try out.data[idx].addMul(alloc, &m_acc, &t_int);
+                        }
+                    }
+                    try t_int.setU64(alloc, p_val);
+                    try m_acc.mul(alloc, &m_acc, &t_int);
+                }
+            }
+            var half_m = IntegerCoeff.zero;
+            defer half_m.deinit(alloc);
+            try half_m.shiftRightFloor(alloc, &m_acc, 1);
+            for (out.data) |*v| {
+                if (v.order(&half_m) == .gt) try v.sub(alloc, v, &m_acc);
+            }
+            return out;
+        }
+
+        for (0..m) |i| {
+            for (0..k_len) |k| {
+                const aik = &self.data[i * k_len + k];
                 if (aik.isZero()) continue;
-                for (0..other.cols) |j| {
-                    const bkj = &other.data[k * other.cols + j];
+                for (0..n) |j| {
+                    const bkj = &other.data[k * n + j];
                     if (bkj.isZero()) continue;
-                    try out.data[i * other.cols + j].addMul(alloc, aik, bkj);
+                    try out.data[i * n + j].addMul(alloc, aik, bkj);
                 }
             }
         }
@@ -207,27 +420,48 @@ pub const Integer = struct {
     // Fraction-free Bareiss Elimination: det, rref, rank, nullspace
     // -------------------------------------------------------------------------
 
-    /// Modular CRT determinant for `n >= 10`: computes `det(A mod p_k)` over 62-bit primes
+    /// Modular CRT determinant for `n >= 10`: computes `det(A mod p_k)` over precomputed 60-bit primes
     /// in pure `u64` arithmetic until `prod(p_k) > 2 * HadamardBound(A)`.
     fn detModularCrt(self: *const Integer, alloc: Allocator) Allocator.Error!IntegerCoeff {
         const n = self.rows;
         // Compute tight Hadamard bound: |det(A)| <= sqrt(prod_i sum_j A[i,j]^2).
+        var all_small = true;
+        var max_bits: usize = 0;
+        for (self.data) |*v| {
+            if (!v.isSmall()) all_small = false;
+            const bl = v.bitLen();
+            if (bl > max_bits) max_bits = bl;
+        }
+        const n_bits: usize = if (n <= 1) 1 else (64 - @as(usize, @clz(@as(u64, n))));
         var sum_row_sq_bits: usize = 0;
-        var sq = IntegerCoeff.zero;
-        defer sq.deinit(alloc);
-        var row_sum = IntegerCoeff.zero;
-        defer row_sum.deinit(alloc);
 
-        for (0..n) |i| {
-            try row_sum.setI64(alloc, 0);
-            for (0..n) |j| {
-                const aij = &self.data[i * n + j];
-                if (aij.isZero()) continue;
-                try sq.mul(alloc, aij, aij);
-                try row_sum.add(alloc, &row_sum, &sq);
+        if (all_small and 2 * max_bits + n_bits <= 126) {
+            for (0..n) |i| {
+                var rs: u128 = 0;
+                const row_off = i * n;
+                for (0..n) |j| {
+                    const av: u128 = @abs(self.data[row_off + j].smallVal());
+                    rs += av * av;
+                }
+                if (rs == 0) return .zero;
+                sum_row_sq_bits += 128 - @as(usize, @clz(rs));
             }
-            if (row_sum.isZero()) return .zero;
-            sum_row_sq_bits += row_sum.bitLen();
+        } else {
+            var sq = IntegerCoeff.zero;
+            defer sq.deinit(alloc);
+            var row_sum = IntegerCoeff.zero;
+            defer row_sum.deinit(alloc);
+            for (0..n) |i| {
+                try row_sum.setI64(alloc, 0);
+                for (0..n) |j| {
+                    const aij = &self.data[i * n + j];
+                    if (aij.isZero()) continue;
+                    try sq.mul(alloc, aij, aij);
+                    try row_sum.add(alloc, &row_sum, &sq);
+                }
+                if (row_sum.isZero()) return .zero;
+                sum_row_sq_bits += row_sum.bitLen();
+            }
         }
         // prod(p_k) must strictly exceed 2 * |det(A)| < 2^((sum_row_sq_bits + 1) / 2 + 2).
         const needed_bits: usize = (sum_row_sq_bits + 1) / 2 + 3;
@@ -240,11 +474,12 @@ pub const Integer = struct {
         var mat_p = try MatMod.initZero(alloc, Modulus.init(2) catch unreachable, n, n);
         defer mat_p.deinit(alloc);
 
-        var p_val: u64 = primes.prevPrimeU64((@as(u64, 1) << 62) - 1).?;
+        var p_iter = primes.CrtPrimeIter{};
         var t_int = IntegerCoeff.zero;
         defer t_int.deinit(alloc);
 
         while (m_acc.bitLen() <= needed_bits) {
+            const p_val = p_iter.next();
             const mod = Modulus.init(p_val) catch unreachable;
             mat_p.mod = mod;
             for (0..n * n) |idx| {
@@ -259,7 +494,6 @@ pub const Integer = struct {
                 try det_acc.setU64(alloc, d_p);
                 try m_acc.setU64(alloc, p_val);
             } else {
-                // Garner CRT step: det_acc + k * m_acc == d_p (mod p_val)
                 const det_mod_p = mod.fromInteger(&det_acc);
                 const m_mod_p = mod.fromInteger(&m_acc);
                 const inv_m = mod.inv(m_mod_p) catch unreachable;
@@ -271,7 +505,6 @@ pub const Integer = struct {
                 try t_int.setU64(alloc, p_val);
                 try m_acc.mul(alloc, &m_acc, &t_int);
             }
-            p_val = primes.prevPrimeU64(p_val - 1).?;
         }
 
         // Symmetric reduction into (-m_acc/2, m_acc/2].
@@ -336,8 +569,166 @@ pub const Integer = struct {
         return d;
     }
 
-    /// Fraction-free Bareiss full Gauss-Jordan RREF (`num / den` is exact RREF over `Q`).
+    /// Fast modular-pivot + Dixon p-adic RREF with exact integer verification.
+    /// Returns `null` if the chosen prime drops rank or Dixon fails (caller falls back to Bareiss).
+    fn tryRrefModularDixon(self: *const Integer, alloc: Allocator) Allocator.Error!?RrefResult {
+        const m = self.rows;
+        const ncols = self.cols;
+        var p_iter = primes.CrtPrimeIter{};
+        const p_val = p_iter.next();
+        const mod = Modulus.init(p_val) catch unreachable;
+
+        // Gaussian elimination mod p tracking BOTH pivot columns and original pivot row indices.
+        const mat_p = try alloc.alloc(u64, m * ncols);
+        defer alloc.free(mat_p);
+        for (0..m * ncols) |idx| mat_p[idx] = mod.fromInteger(&self.data[idx]);
+
+        const row_perm = try alloc.alloc(usize, m);
+        defer alloc.free(row_perm);
+        for (0..m) |r| row_perm[r] = r;
+
+        var piv_cols: std.ArrayList(usize) = .empty;
+        defer piv_cols.deinit(alloc);
+
+        var piv_row: usize = 0;
+        for (0..ncols) |col| {
+            if (piv_row >= m) break;
+            var found: ?usize = null;
+            for (piv_row..m) |r| {
+                if (mat_p[r * ncols + col] != 0) {
+                    found = r;
+                    break;
+                }
+            }
+            const r_idx = found orelse continue;
+            if (r_idx != piv_row) {
+                for (col..ncols) |j| std.mem.swap(u64, &mat_p[piv_row * ncols + j], &mat_p[r_idx * ncols + j]);
+                std.mem.swap(usize, &row_perm[piv_row], &row_perm[r_idx]);
+            }
+            const piv_val = mat_p[piv_row * ncols + col];
+            const piv_inv = mod.inv(piv_val) catch return null;
+            const row_p = mat_p[piv_row * ncols .. (piv_row + 1) * ncols];
+            for (piv_row + 1..m) |i| {
+                const row_i = mat_p[i * ncols .. (i + 1) * ncols];
+                const factor_raw = row_i[col];
+                if (factor_raw == 0) continue;
+                const factor_p = mod.initPrecon(mod.mul(factor_raw, piv_inv));
+                row_i[col] = 0;
+                for (col + 1..ncols) |j| {
+                    row_i[j] = mod.sub(row_i[j], mod.mulPrecon(row_p[j], factor_p));
+                }
+            }
+            try piv_cols.append(alloc, col);
+            piv_row += 1;
+        }
+
+        const rk = piv_row;
+        if (rk == 0) {
+            if (!self.isZero()) return null;
+            return .{
+                .num = try initZero(alloc, m, ncols),
+                .den = .one,
+                .pivots = &.{},
+                .rank = 0,
+            };
+        }
+
+        // If rank == cols (zero free columns), the RREF is provably [I_rk; 0] with den == 1!
+        if (rk == ncols) {
+            var out_mat = try initZero(alloc, m, ncols);
+            errdefer out_mat.deinit(alloc);
+            for (0..rk) |t| out_mat.data[t * ncols + piv_cols.items[t]] = .one;
+            const piv_slice = try piv_cols.toOwnedSlice(alloc);
+            return .{ .num = out_mat, .den = .one, .pivots = piv_slice, .rank = rk };
+        }
+
+        const is_piv_col = try alloc.alloc(bool, ncols);
+        defer alloc.free(is_piv_col);
+        @memset(is_piv_col, false);
+        for (piv_cols.items) |c| is_piv_col[c] = true;
+
+        const free_cols = try alloc.alloc(usize, ncols - rk);
+        defer alloc.free(free_cols);
+        var f_idx: usize = 0;
+        for (0..ncols) |c| {
+            if (!is_piv_col[c]) {
+                free_cols[f_idx] = c;
+                f_idx += 1;
+            }
+        }
+        const n_free = free_cols.len;
+
+        // Extract nonsingular `rk x rk` pivot submatrix A_sub and `rk x n_free` RHS B_sub.
+        var a_sub = try initZero(alloc, rk, rk);
+        defer a_sub.deinit(alloc);
+        var b_sub = try initZero(alloc, rk, n_free);
+        defer b_sub.deinit(alloc);
+        for (0..rk) |r| {
+            const orig_r = row_perm[r];
+            for (0..rk) |c| {
+                a_sub.data[r * rk + c] = try self.data[orig_r * ncols + piv_cols.items[c]].clone(alloc);
+            }
+            for (0..n_free) |j| {
+                b_sub.data[r * n_free + j] = try self.data[orig_r * ncols + free_cols[j]].clone(alloc);
+            }
+        }
+
+        // Solve A_sub * X = B_sub via Dixon p-adic lifting (returns exact verified N / d).
+        const MatRat = @import("Rational.zig").Rational;
+        var sol_rat = (try MatRat.trySolveDixon(alloc, &a_sub, &b_sub)) orelse return null;
+        defer sol_rat.deinit(alloc);
+
+        // If rank < rows, verify every non-pivot row lies in the row space of the pivot rows:
+        // sum_{s=0}^{rk-1} A[orig_i, piv_cols[s]] * N[s, j] == d * A[orig_i, free_cols[j]].
+        if (rk < m) {
+            var lhs = IntegerCoeff.zero;
+            defer lhs.deinit(alloc);
+            var rhs = IntegerCoeff.zero;
+            defer rhs.deinit(alloc);
+            for (rk..m) |r| {
+                const orig_r = row_perm[r];
+                for (0..n_free) |j| {
+                    try lhs.setI64(alloc, 0);
+                    for (0..rk) |s| {
+                        const a_is = &self.data[orig_r * ncols + piv_cols.items[s]];
+                        const n_sj = &sol_rat.num.data[s * n_free + j];
+                        if (!a_is.isZero() and !n_sj.isZero()) {
+                            try lhs.addMul(alloc, a_is, n_sj);
+                        }
+                    }
+                    try rhs.mul(alloc, &sol_rat.den, &self.data[orig_r * ncols + free_cols[j]]);
+                    if (!lhs.eql(&rhs)) return null;
+                }
+            }
+        }
+
+        // Assemble canonical RREF matrix (already canonical because gcd(content(N), d) == 1 and pivots == d).
+        var out_mat = try initZero(alloc, m, ncols);
+        errdefer out_mat.deinit(alloc);
+        for (0..rk) |r| {
+            out_mat.data[r * ncols + piv_cols.items[r]] = try sol_rat.den.clone(alloc);
+            for (0..n_free) |j| {
+                out_mat.data[r * ncols + free_cols[j]] = try sol_rat.num.data[r * n_free + j].clone(alloc);
+            }
+        }
+        var den_out = try sol_rat.den.clone(alloc);
+        errdefer den_out.deinit(alloc);
+        const piv_slice = try piv_cols.toOwnedSlice(alloc);
+        return .{
+            .num = out_mat,
+            .den = den_out,
+            .pivots = piv_slice,
+            .rank = rk,
+        };
+    }
+
+    /// Fraction-free RREF (`num / den` is exact RREF over `Q`): uses modular-pivot + Dixon lifting
+    /// for `min(rows, cols) >= 6` with exact verification and Bareiss fallback.
     pub fn rref(self: *const Integer, alloc: Allocator) Allocator.Error!RrefResult {
+        if (@min(self.rows, self.cols) >= 6) {
+            if (try self.tryRrefModularDixon(alloc)) |res| return res;
+        }
+
         var mat = try self.clone(alloc);
         errdefer mat.deinit(alloc);
         var pivots: std.ArrayList(usize) = .empty;
@@ -364,22 +755,29 @@ pub const Integer = struct {
             }
             const r_idx = found orelse continue;
             if (r_idx != piv_row) {
-                for (0..self.cols) |j| {
+                for (col..self.cols) |j| {
                     IntegerCoeff.swap(&mat.data[piv_row * self.cols + j], &mat.data[r_idx * self.cols + j]);
                 }
             }
             try piv.set(alloc, &mat.data[piv_row * self.cols + col]);
 
+            // Update existing pivot diagonals `mat[r, pivots[r]] = piv` directly (skipping all other j < col!).
+            for (pivots.items, 0..) |pc, r| {
+                try mat.data[r * self.cols + pc].set(alloc, &piv);
+            }
             for (0..self.rows) |i| {
                 if (i == piv_row) continue;
                 try mik.set(alloc, &mat.data[i * self.cols + col]);
-                for (0..self.cols) |j| {
-                    if (j == col) continue;
-                    try tmp.mul(alloc, &piv, &mat.data[i * self.cols + j]);
-                    if (!mik.isZero()) {
-                        try tmp.subMul(alloc, &mik, &mat.data[piv_row * self.cols + j]);
+                const mik_zero = mik.isZero();
+                for (col + 1..self.cols) |j| {
+                    const cell = &mat.data[i * self.cols + j];
+                    if (mik_zero and cell.isZero()) continue;
+                    try tmp.mul(alloc, &piv, cell);
+                    if (!mik_zero) {
+                        const pj = &mat.data[piv_row * self.cols + j];
+                        if (!pj.isZero()) try tmp.subMul(alloc, &mik, pj);
                     }
-                    mat.data[i * self.cols + j].divExact(alloc, &tmp, &prev_piv) catch |err| switch (err) {
+                    cell.divExact(alloc, &tmp, &prev_piv) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.DivisionByZero => unreachable,
                     };
@@ -472,11 +870,113 @@ pub const Integer = struct {
         return basis;
     }
 
-    /// Exact characteristic polynomial `det(x * I - self)` via division-free Berkowitz algorithm.
+    /// Modular CRT characteristic polynomial for `n >= 6`: runs `O(n^3)` Hessenberg `MatMod.charPoly`
+    /// over precomputed 60-bit primes until `prod(p_k) > 2 * HadamardCharPolyBound(A)`.
+    fn charPolyModularCrt(self: *const Integer, alloc: Allocator) Allocator.Error!PolyInt {
+        const n = self.rows;
+        // Provable Hadamard coefficient bound on det(x*I - A):
+        // |c_{n-r}| <= binom(n, r) * prod_i max(1, ||row_i||_2) <= 2^n * sqrt(prod_i max(1, sum_j A[i,j]^2)).
+        var all_small = true;
+        var max_bits: usize = 0;
+        for (self.data) |*v| {
+            if (!v.isSmall()) all_small = false;
+            const bl = v.bitLen();
+            if (bl > max_bits) max_bits = bl;
+        }
+        const n_bits: usize = if (n <= 1) 1 else (64 - @as(usize, @clz(@as(u64, n))));
+        var sum_row_sq_bits: usize = 0;
+
+        if (all_small and 2 * max_bits + n_bits <= 126) {
+            for (0..n) |i| {
+                var rs: u128 = 0;
+                const row_off = i * n;
+                for (0..n) |j| {
+                    const av: u128 = @abs(self.data[row_off + j].smallVal());
+                    rs += av * av;
+                }
+                if (rs > 1) sum_row_sq_bits += 128 - @as(usize, @clz(rs));
+            }
+        } else {
+            var sq = IntegerCoeff.zero;
+            defer sq.deinit(alloc);
+            var row_sum = IntegerCoeff.zero;
+            defer row_sum.deinit(alloc);
+            for (0..n) |i| {
+                try row_sum.setI64(alloc, 0);
+                for (0..n) |j| {
+                    const aij = &self.data[i * n + j];
+                    if (aij.isZero()) continue;
+                    try sq.mul(alloc, aij, aij);
+                    try row_sum.add(alloc, &row_sum, &sq);
+                }
+                if (!row_sum.isZero()) sum_row_sq_bits += row_sum.bitLen();
+            }
+        }
+        const needed_bits: usize = n + (sum_row_sq_bits + 1) / 2 + 4;
+
+        const acc = try alloc.alloc(IntegerCoeff, n + 1);
+        @memset(acc, .zero);
+        defer {
+            for (acc) |*v| v.deinit(alloc);
+            alloc.free(acc);
+        }
+        acc[n] = .one;
+
+        var mat_p = try MatMod.initZero(alloc, Modulus.init(2) catch unreachable, n, n);
+        defer mat_p.deinit(alloc);
+
+        var m_acc = IntegerCoeff.one;
+        defer m_acc.deinit(alloc);
+        var p_iter = primes.CrtPrimeIter{};
+        var t_int = IntegerCoeff.zero;
+        defer t_int.deinit(alloc);
+
+        while (m_acc.bitLen() <= needed_bits) {
+            const p_val = p_iter.next();
+            const mod = Modulus.init(p_val) catch unreachable;
+            mat_p.mod = mod;
+            for (0..n * n) |idx| mat_p.data[idx] = mod.fromInteger(&self.data[idx]);
+            var cp_p = mat_p.charPoly(alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            };
+            defer cp_p.deinit(alloc);
+
+            if (m_acc.isOne()) {
+                for (0..n) |i| try acc[i].setU64(alloc, cp_p.coeff(i));
+                try m_acc.setU64(alloc, p_val);
+            } else {
+                const inv_m = mod.inv(mod.fromInteger(&m_acc)) catch unreachable;
+                const inv_m_p = mod.initPrecon(inv_m);
+                for (0..n) |i| {
+                    const cur_p = mod.fromInteger(&acc[i]);
+                    const k_p = mod.mulPrecon(mod.sub(cp_p.coeff(i), cur_p), inv_m_p);
+                    if (k_p != 0) {
+                        try t_int.setU64(alloc, k_p);
+                        try acc[i].addMul(alloc, &m_acc, &t_int);
+                    }
+                }
+                try t_int.setU64(alloc, p_val);
+                try m_acc.mul(alloc, &m_acc, &t_int);
+            }
+        }
+
+        var half_m = IntegerCoeff.zero;
+        defer half_m.deinit(alloc);
+        try half_m.shiftRightFloor(alloc, &m_acc, 1);
+        for (0..n) |i| {
+            if (acc[i].order(&half_m) == .gt) try acc[i].sub(alloc, &acc[i], &m_acc);
+        }
+        return PolyInt.fromSlice(alloc, acc);
+    }
+
+    /// Exact characteristic polynomial `det(x * I - self)`: modular CRT Hessenberg (`n >= 6`)
+    /// or division-free Berkowitz (`n < 6`).
     pub fn charPoly(self: *const Integer, alloc: Allocator) Error!PolyInt {
         if (self.rows != self.cols) return error.NotSquare;
         const n = self.rows;
         if (n == 0) return PolyInt.fromI64(alloc, 1);
+        if (n >= 6) return self.charPolyModularCrt(alloc);
 
         const p = try alloc.alloc(IntegerCoeff, n + 1);
         @memset(p, .zero);

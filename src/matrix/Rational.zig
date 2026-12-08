@@ -105,11 +105,14 @@ pub const Rational = struct {
         }
         if (self.den.isOne()) return;
 
-        var c = try self.num.content(alloc);
-        defer c.deinit(alloc);
-        var g = IntegerCoeff.zero;
+        // Start from `self.den` and early-exit as soon as gcd hits 1 (avoids scanning full matrix!).
+        var g = try self.den.clone(alloc);
         defer g.deinit(alloc);
-        try g.gcd(alloc, &c, &self.den);
+        for (self.num.data) |*v| {
+            if (v.isZero()) continue;
+            try g.gcd(alloc, &g, v);
+            if (g.isOne()) return;
+        }
         if (!g.isOne()) {
             var new_num = self.num.divExactScalar(alloc, &g) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -464,9 +467,43 @@ pub const Rational = struct {
         };
     }
 
+    /// Delayed-`u128` dot product `sum(a[j] * b[j]) mod mod` for Dixon modular matrix-vector multiply.
+    inline fn dotModU64(mod: Modulus, a: []const u64, b: []const u64) u64 {
+        const len = a.len;
+        if (len == 0) return 0;
+        // CrtPrimeIter primes are < 2^60, so (p-1)^2 < 2^120 => up to 256 terms fit in u128!
+        const m1: u128 = mod.m - 1;
+        const max_prod = m1 * m1;
+        const chunk: usize = if (max_prod == 0) 1024 else @intCast(@min((std.math.maxInt(u128) - m1) / max_prod, @as(u128, 4096)));
+        var s: usize = 0;
+        if (chunk >= len) {
+            var acc0: u128 = 0;
+            var acc1: u128 = 0;
+            var acc2: u128 = 0;
+            var acc3: u128 = 0;
+            while (s + 4 <= len) : (s += 4) {
+                acc0 += @as(u128, a[s]) * @as(u128, b[s]);
+                acc1 += @as(u128, a[s + 1]) * @as(u128, b[s + 1]);
+                acc2 += @as(u128, a[s + 2]) * @as(u128, b[s + 2]);
+                acc3 += @as(u128, a[s + 3]) * @as(u128, b[s + 3]);
+            }
+            var sum: u128 = acc0 + acc1 + acc2 + acc3;
+            while (s < len) : (s += 1) sum += @as(u128, a[s]) * @as(u128, b[s]);
+            return mod.reduceU128(sum);
+        }
+        var total: u64 = 0;
+        while (s < len) {
+            const end = @min(s + chunk, len);
+            var acc: u128 = total;
+            while (s < end) : (s += 1) acc += @as(u128, a[s]) * @as(u128, b[s]);
+            total = mod.reduceU128(acc);
+        }
+        return total;
+    }
+
     /// Try Dixon p-adic lifting on a square integer system `A_int * X = B_int` (`n x n` by `n x k`).
     /// Returns `null` if `A_int` appears singular mod 3 primes or verification fails (caller falls back to Bareiss).
-    fn trySolveDixon(
+    pub fn trySolveDixon(
         alloc: Allocator,
         a_int: *const MatInt,
         b_int: *const MatInt,
@@ -475,8 +512,9 @@ pub const Rational = struct {
         const k = b_int.cols;
         if (k == 0) return try initZero(alloc, n, 0);
 
-        // Find a 61-bit prime p such that A_int mod p is invertible.
-        var p_val: u64 = primes.prevPrimeU64((@as(u64, 1) << 61) - 1).?;
+        // Find a precomputed 60-bit prime p such that A_int mod p is invertible.
+        var p_iter = primes.CrtPrimeIter{};
+        var p_val: u64 = p_iter.next();
         var mod = Modulus.init(p_val) catch unreachable;
         var a_inv_p: ?MatMod = null;
         defer if (a_inv_p) |*m| m.deinit(alloc);
@@ -492,52 +530,99 @@ pub const Rational = struct {
                 break;
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.SingularMatrix => {},
+                error.SingularMatrix, error.NotInvertible => {},
                 else => unreachable,
             }
-            p_val = primes.prevPrimeU64(p_val - 1).?;
+            p_val = p_iter.next();
         }
         const inv_p = if (a_inv_p) |*m| m else return null;
 
         // Compute Hadamard upper bound on |det(A_int)| and max |x_num| via column norms.
+        // Fast u128 scan when entries are small, avoiding n^2 Integer allocations.
+        var max_a_bits: usize = 0;
+        var max_b_bits: usize = 0;
+        var all_a_small = true;
+        var all_b_small = true;
+        for (a_int.data) |*v| {
+            if (!v.isSmall()) all_a_small = false;
+            const bl = v.bitLen();
+            if (bl > max_a_bits) max_a_bits = bl;
+        }
+        for (b_int.data) |*v| {
+            if (!v.isSmall()) all_b_small = false;
+            const bl = v.bitLen();
+            if (bl > max_b_bits) max_b_bits = bl;
+        }
+
         var sum_a_col_bits: usize = 0;
         var min_a_col_bits: usize = std.math.maxInt(usize);
-        var sq = IntegerCoeff.zero;
-        defer sq.deinit(alloc);
-        var col_sum = IntegerCoeff.zero;
-        defer col_sum.deinit(alloc);
-
-        for (0..n) |c| {
-            try col_sum.setI64(alloc, 0);
-            for (0..n) |r| {
-                const v = &a_int.data[r * n + c];
-                if (v.isZero()) continue;
-                try sq.mul(alloc, v, v);
-                try col_sum.add(alloc, &col_sum, &sq);
-            }
-            if (col_sum.isZero()) return null;
-            const cb = col_sum.bitLen();
-            sum_a_col_bits += cb;
-            if (cb < min_a_col_bits) min_a_col_bits = cb;
-        }
         var max_b_col_bits: usize = 1;
-        for (0..k) |c| {
-            try col_sum.setI64(alloc, 0);
-            for (0..n) |r| {
-                const v = &b_int.data[r * k + c];
-                if (v.isZero()) continue;
-                try sq.mul(alloc, v, v);
-                try col_sum.add(alloc, &col_sum, &sq);
+        const n_bits: usize = if (n <= 1) 1 else (64 - @as(usize, @clz(@as(u64, n))));
+
+        if (all_a_small and 2 * max_a_bits + n_bits <= 126) {
+            for (0..n) |c| {
+                var cs: u128 = 0;
+                for (0..n) |r| {
+                    const av: u128 = @abs(a_int.data[r * n + c].smallVal());
+                    cs += av * av;
+                }
+                if (cs == 0) return null;
+                const cb: usize = 128 - @as(usize, @clz(cs));
+                sum_a_col_bits += cb;
+                if (cb < min_a_col_bits) min_a_col_bits = cb;
             }
-            const cb = col_sum.bitLen();
-            if (cb > max_b_col_bits) max_b_col_bits = cb;
+        } else {
+            var sq = IntegerCoeff.zero;
+            defer sq.deinit(alloc);
+            var col_sum = IntegerCoeff.zero;
+            defer col_sum.deinit(alloc);
+            for (0..n) |c| {
+                try col_sum.setI64(alloc, 0);
+                for (0..n) |r| {
+                    const v = &a_int.data[r * n + c];
+                    if (v.isZero()) continue;
+                    try sq.mul(alloc, v, v);
+                    try col_sum.add(alloc, &col_sum, &sq);
+                }
+                if (col_sum.isZero()) return null;
+                const cb = col_sum.bitLen();
+                sum_a_col_bits += cb;
+                if (cb < min_a_col_bits) min_a_col_bits = cb;
+            }
+        }
+        if (all_b_small and 2 * max_b_bits + n_bits <= 126) {
+            for (0..k) |c| {
+                var cs: u128 = 0;
+                for (0..n) |r| {
+                    const bv: u128 = @abs(b_int.data[r * k + c].smallVal());
+                    cs += bv * bv;
+                }
+                const cb: usize = if (cs == 0) 0 else (128 - @as(usize, @clz(cs)));
+                if (cb > max_b_col_bits) max_b_col_bits = cb;
+            }
+        } else {
+            var sq = IntegerCoeff.zero;
+            defer sq.deinit(alloc);
+            var col_sum = IntegerCoeff.zero;
+            defer col_sum.deinit(alloc);
+            for (0..k) |c| {
+                try col_sum.setI64(alloc, 0);
+                for (0..n) |r| {
+                    const v = &b_int.data[r * k + c];
+                    if (v.isZero()) continue;
+                    try sq.mul(alloc, v, v);
+                    try col_sum.add(alloc, &col_sum, &sq);
+                }
+                const cb = col_sum.bitLen();
+                if (cb > max_b_col_bits) max_b_col_bits = cb;
+            }
         }
 
-        const den_bits: usize = (sum_a_col_bits + 1) / 2 + 1;
-        const num_bits: usize = (sum_a_col_bits - min_a_col_bits + max_b_col_bits + 1) / 2 + 1;
-        // Need p^steps > 2 * 2^num_bits * 2^den_bits = 2^(num_bits + den_bits + 1).
-        const needed_bits: usize = num_bits + den_bits + 4;
-        const p_bits: usize = 60; // 2^60 < p < 2^61
+        const den_bits: usize = (sum_a_col_bits + 1) / 2 + 2;
+        const num_bits: usize = (sum_a_col_bits - min_a_col_bits + max_b_col_bits + 1) / 2 + 2;
+        // Strictly guarantee p^steps > 2 * 2^num_bits * 2^den_bits = 2^(num_bits + den_bits + 1).
+        const needed_bits: usize = num_bits + den_bits + 3;
+        const p_bits: usize = 59; // 2^59 < p < 2^60
         const steps: usize = @max(@as(usize, 1), (needed_bits + p_bits - 1) / p_bits);
 
         var bound_n = IntegerCoeff.one;
@@ -547,20 +632,41 @@ pub const Rational = struct {
         defer bound_d.deinit(alloc);
         try bound_d.shiftLeft(alloc, &bound_d, den_bits);
 
-        const sol_rats = try alloc.alloc(RationalCoeff, n * k);
-        @memset(sol_rats, .zero);
+        // Pre-allocate final numerator matrix + per-column denominators so we avoid RationalCoeff churn.
+        const col_nums = try alloc.alloc(IntegerCoeff, n * k);
+        @memset(col_nums, .zero);
         defer {
-            for (sol_rats) |*r| r.deinit(alloc);
-            alloc.free(sol_rats);
+            for (col_nums) |*v| v.deinit(alloc);
+            alloc.free(col_nums);
+        }
+        const col_dens = try alloc.alloc(IntegerCoeff, k);
+        @memset(col_dens, .one);
+        defer {
+            for (col_dens) |*v| v.deinit(alloc);
+            alloc.free(col_dens);
+        }
+
+        // Fast i64 residual invariant: if max(|A_ij|) * n < 2^61 and max(|b_i|) < 2^62,
+        // then |r_t[i]| < 2^62 holds for ALL t >= 0 by induction and r_t - A*y_t fits in i128!
+        const use_i64_res = all_a_small and all_b_small and (max_a_bits + n_bits <= 60) and (max_b_bits <= 61);
+        const use_i128_dot = all_a_small and (max_a_bits + n_bits <= 63);
+        var a_small: ?[]i64 = null;
+        defer if (a_small) |s| alloc.free(s);
+        if (use_i128_dot) {
+            const s = try alloc.alloc(i64, n * n);
+            for (a_int.data, 0..) |v, idx| s[idx] = v.smallVal();
+            a_small = s;
         }
 
         // Scratch vectors per column.
-        const r_vec = try alloc.alloc(IntegerCoeff, n);
-        @memset(r_vec, .zero);
-        defer {
+        const r_i64: []i64 = if (use_i64_res) try alloc.alloc(i64, n) else &.{};
+        defer if (use_i64_res) alloc.free(r_i64);
+        const r_vec: []IntegerCoeff = if (!use_i64_res) try alloc.alloc(IntegerCoeff, n) else &.{};
+        if (!use_i64_res) @memset(r_vec, .zero);
+        defer if (!use_i64_res) {
             for (r_vec) |*v| v.deinit(alloc);
             alloc.free(r_vec);
-        }
+        };
         const x_mod = try alloc.alloc(IntegerCoeff, n);
         @memset(x_mod, .zero);
         defer {
@@ -571,22 +677,11 @@ pub const Rational = struct {
         defer alloc.free(r_p);
         const y_p = try alloc.alloc(u64, n);
         defer alloc.free(y_p);
-
-        // Check if all entries of A_int fit in small i64 with headroom for i128 dot products
-        // (n * max(|a_ij|) * 2^61 < 2^127 => max_a_bits + log2(n) <= 64).
-        var max_a_bits: usize = 0;
-        for (a_int.data) |*v| {
-            const bl = v.bitLen();
-            if (bl > max_a_bits) max_a_bits = bl;
-        }
-        const n_bits: usize = if (n <= 1) 1 else (64 - @as(usize, @clz(@as(u64, n))));
-        const use_i128_dot = (max_a_bits + n_bits <= 63);
-        var a_small: ?[]i64 = null;
-        defer if (a_small) |s| alloc.free(s);
-        if (use_i128_dot) {
-            const s = try alloc.alloc(i64, n * n);
-            for (a_int.data, 0..) |*v, idx| s[idx] = v.toInt(i64) catch unreachable;
-            a_small = s;
+        const x_scaled = try alloc.alloc(IntegerCoeff, n);
+        @memset(x_scaled, .zero);
+        defer {
+            for (x_scaled) |*v| v.deinit(alloc);
+            alloc.free(x_scaled);
         }
 
         var p_int = try IntegerCoeff.initU64(alloc, p_val);
@@ -597,147 +692,262 @@ pub const Rational = struct {
         defer yi_int.deinit(alloc);
         var dot_int = IntegerCoeff.zero;
         defer dot_int.deinit(alloc);
+        var half_m = IntegerCoeff.zero;
+        defer half_m.deinit(alloc);
+        var cand_n = IntegerCoeff.zero;
+        defer cand_n.deinit(alloc);
+        var abs_cand = IntegerCoeff.zero;
+        defer abs_cand.deinit(alloc);
+        var lhs_acc = IntegerCoeff.zero;
+        defer lhs_acc.deinit(alloc);
+        var rhs_chk = IntegerCoeff.zero;
+        defer rhs_chk.deinit(alloc);
+        var cur_bn = IntegerCoeff.zero;
+        defer cur_bn.deinit(alloc);
+        var cur_bd = IntegerCoeff.zero;
+        defer cur_bd.deinit(alloc);
+        // Share discovered denominator across RHS columns (massive win on multi-RHS / RREF!).
+        var shared_lcm = IntegerCoeff.one;
+        defer shared_lcm.deinit(alloc);
+        var scale_prev = IntegerCoeff.zero;
+        defer scale_prev.deinit(alloc);
+        var g_tmp = IntegerCoeff.zero;
+        defer g_tmp.deinit(alloc);
 
         for (0..k) |col| {
             for (0..n) |i| {
-                try r_vec[i].set(alloc, &b_int.data[i * k + col]);
+                if (use_i64_res) {
+                    r_i64[i] = b_int.data[i * k + col].smallVal();
+                } else {
+                    try r_vec[i].set(alloc, &b_int.data[i * k + col]);
+                }
                 try x_mod[i].setI64(alloc, 0);
             }
             try p_pow.setI64(alloc, 1);
 
-            for (0..steps) |_| {
+            var solved_col = false;
+            var step_idx: usize = 0;
+            while (step_idx < steps) {
+                step_idx += 1;
                 var all_r_zero = true;
-                for (0..n) |i| {
-                    if (!r_vec[i].isZero()) all_r_zero = false;
-                    r_p[i] = mod.fromInteger(&r_vec[i]);
-                }
-                if (all_r_zero) {
-                    try p_pow.mul(alloc, &p_pow, &p_int);
-                    continue;
-                }
-                // y_p = A_inv_p * r_p (mod p)
-                for (0..n) |i| {
-                    var acc: u64 = 0;
-                    const row_off = i * n;
-                    for (0..n) |j| {
-                        const rj = r_p[j];
-                        if (rj != 0) acc = mod.addMul(acc, inv_p.data[row_off + j], rj);
-                    }
-                    y_p[i] = acc;
-                }
-                // x_mod += y_p * p_pow
-                for (0..n) |i| {
-                    if (y_p[i] != 0) {
-                        try yi_int.setU64(alloc, y_p[i]);
-                        try x_mod[i].addMul(alloc, &yi_int, &p_pow);
-                    }
-                }
-                // r_vec = (r_vec - A_int * y_p) / p
-                if (a_small) |as| {
+                if (use_i64_res) {
                     for (0..n) |i| {
-                        const row_off = i * n;
-                        var dot: i128 = 0;
-                        for (0..n) |j| {
-                            dot += @as(i128, as[row_off + j]) * @as(i128, y_p[j]);
-                        }
-                        if (dot != 0) {
-                            try dot_int.setInt(alloc, dot);
-                            try r_vec[i].sub(alloc, &r_vec[i], &dot_int);
-                        }
-                        if (!r_vec[i].isZero()) {
-                            r_vec[i].divExact(alloc, &r_vec[i], &p_int) catch |err| switch (err) {
-                                error.OutOfMemory => return error.OutOfMemory,
-                                else => return null,
-                            };
-                        }
+                        const rv = r_i64[i];
+                        if (rv != 0) all_r_zero = false;
+                        r_p[i] = mod.fromI64(rv);
                     }
                 } else {
                     for (0..n) |i| {
-                        const row_off = i * n;
-                        for (0..n) |j| {
-                            if (y_p[j] == 0 or a_int.data[row_off + j].isZero()) continue;
-                            try yi_int.setU64(alloc, y_p[j]);
-                            try r_vec[i].subMul(alloc, &a_int.data[row_off + j], &yi_int);
+                        if (!r_vec[i].isZero()) all_r_zero = false;
+                        r_p[i] = mod.fromInteger(&r_vec[i]);
+                    }
+                }
+
+                if (!all_r_zero) {
+                    // y_p = A_inv_p * r_p (mod p) via delayed-u128 dot product.
+                    for (0..n) |i| {
+                        y_p[i] = dotModU64(mod, inv_p.data[i * n .. (i + 1) * n], r_p);
+                    }
+                    // x_mod += y_p * p_pow
+                    for (0..n) |i| {
+                        if (y_p[i] != 0) {
+                            try yi_int.setU64(alloc, y_p[i]);
+                            try x_mod[i].addMul(alloc, &yi_int, &p_pow);
                         }
-                        if (!r_vec[i].isZero()) {
-                            r_vec[i].divExact(alloc, &r_vec[i], &p_int) catch |err| switch (err) {
-                                error.OutOfMemory => return error.OutOfMemory,
-                                else => return null,
-                            };
+                    }
+                    // r_vec = (r_vec - A_int * y_p) / p
+                    if (use_i64_res) {
+                        const as = a_small.?;
+                        const p128: i128 = @intCast(p_val);
+                        for (0..n) |i| {
+                            const row_off = i * n;
+                            var dot: i128 = 0;
+                            for (0..n) |j| {
+                                dot += @as(i128, as[row_off + j]) * @as(i128, y_p[j]);
+                            }
+                            const diff: i128 = @as(i128, r_i64[i]) - dot;
+                            if (@rem(diff, p128) != 0) return null;
+                            r_i64[i] = @intCast(@divTrunc(diff, p128));
+                        }
+                    } else if (a_small) |as| {
+                        for (0..n) |i| {
+                            const row_off = i * n;
+                            var dot: i128 = 0;
+                            for (0..n) |j| {
+                                dot += @as(i128, as[row_off + j]) * @as(i128, y_p[j]);
+                            }
+                            if (dot != 0) {
+                                try dot_int.setInt(alloc, dot);
+                                try r_vec[i].sub(alloc, &r_vec[i], &dot_int);
+                            }
+                            if (!r_vec[i].isZero()) {
+                                r_vec[i].divExact(alloc, &r_vec[i], &p_int) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    else => return null,
+                                };
+                            }
+                        }
+                    } else {
+                        for (0..n) |i| {
+                            const row_off = i * n;
+                            for (0..n) |j| {
+                                if (y_p[j] == 0 or a_int.data[row_off + j].isZero()) continue;
+                                try yi_int.setU64(alloc, y_p[j]);
+                                try r_vec[i].subMul(alloc, &a_int.data[row_off + j], &yi_int);
+                            }
+                            if (!r_vec[i].isZero()) {
+                                r_vec[i].divExact(alloc, &r_vec[i], &p_int) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    else => return null,
+                                };
+                            }
                         }
                     }
                 }
                 try p_pow.mul(alloc, &p_pow, &p_int);
-            }
 
-            // Common-denominator Wang rational reconstruction for column `col`:
-            // Most systems share a single denominator D = |det(A)| across all entries, so once
-            // `common_den` is found from entry 0, entries 1..n-1 are recovered by a single mul+mod!
-            var col_lcm = IntegerCoeff.one;
-            defer col_lcm.deinit(alloc);
-            var half_m = IntegerCoeff.zero;
-            defer half_m.deinit(alloc);
-            try half_m.shiftRightFloor(alloc, &p_pow, 1);
-            var cand_n = IntegerCoeff.zero;
-            defer cand_n.deinit(alloc);
-            var abs_cand = IntegerCoeff.zero;
-            defer abs_cand.deinit(alloc);
+                // Attempt reconstruction at final step, on vanished residual, or at power-of-2 checkpoints
+                // for larger systems (`steps >= 8`) to avoid wasted failed reconstructions on small systems.
+                const is_final = (step_idx == steps);
+                const try_early = all_r_zero or (steps >= 8 and (step_idx == 4 or step_idx == 8 or step_idx == 16 or step_idx == 32));
+                if (!is_final and !try_early) continue;
 
-            for (0..n) |i| {
-                if (x_mod[i].isZero()) {
-                    sol_rats[i * k + col] = .zero;
-                    continue;
+                const bn_ptr: *const IntegerCoeff = if (is_final) &bound_n else blk_b: {
+                    const cur_bits = p_pow.bitLen();
+                    if (cur_bits < 12) continue;
+                    const half_b = (cur_bits - 6) / 2;
+                    try cur_bn.setI64(alloc, 1);
+                    try cur_bn.shiftLeft(alloc, &cur_bn, half_b);
+                    try cur_bd.set(alloc, &cur_bn);
+                    break :blk_b &cur_bn;
+                };
+                const bd_ptr: *const IntegerCoeff = if (is_final) &bound_d else &cur_bd;
+
+                // Direct common-denominator reconstruction (ZERO per-entry RationalCoeff GCDs!):
+                // seed `col_lcm` from `shared_lcm` when already discovered on an earlier column!
+                var col_lcm = IntegerCoeff.one;
+                defer col_lcm.deinit(alloc);
+                if (!shared_lcm.isOne() and shared_lcm.order(bd_ptr) != .gt) {
+                    try col_lcm.set(alloc, &shared_lcm);
                 }
-                var hit_fast = false;
-                if (i > 0) {
-                    // Try cand_n = sym((x_mod[i] * col_lcm) mod p_pow).
-                    try cand_n.mul(alloc, &x_mod[i], &col_lcm);
-                    cand_n.remFloor(alloc, &cand_n, &p_pow) catch unreachable;
-                    if (cand_n.order(&half_m) == .gt) try cand_n.sub(alloc, &cand_n, &p_pow);
-                    try abs_cand.abs(alloc, &cand_n);
-                    if (abs_cand.order(&bound_n) != .gt) {
-                        sol_rats[i * k + col] = RationalCoeff.initFromIntegers(alloc, &cand_n, &col_lcm) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.DivisionByZero => unreachable,
-                        };
-                        hit_fast = true;
+                try half_m.shiftRightFloor(alloc, &p_pow, 1);
+
+                var rec_ok = true;
+                for (0..n) |i| {
+                    if (x_mod[i].isZero()) {
+                        try x_scaled[i].setI64(alloc, 0);
+                        continue;
+                    }
+                    // Try fast recovery using current `col_lcm` (skip on entry 0 if `col_lcm == 1` and !all_r_zero).
+                    var hit_fast = false;
+                    if (i > 0 or !col_lcm.isOne() or all_r_zero) {
+                        if (col_lcm.isOne()) {
+                            try cand_n.set(alloc, &x_mod[i]);
+                        } else {
+                            try cand_n.mul(alloc, &x_mod[i], &col_lcm);
+                            cand_n.remFloor(alloc, &cand_n, &p_pow) catch unreachable;
+                        }
+                        if (cand_n.order(&half_m) == .gt) try cand_n.sub(alloc, &cand_n, &p_pow);
+                        try abs_cand.abs(alloc, &cand_n);
+                        if (abs_cand.order(bn_ptr) != .gt) {
+                            try x_scaled[i].set(alloc, &cand_n);
+                            hit_fast = true;
+                        }
+                    }
+                    if (!hit_fast) {
+                        if (try wangReconstruct(alloc, &x_mod[i], &p_pow, bn_ptr, bd_ptr)) |rec_val| {
+                            var rec = rec_val;
+                            defer rec.deinit(alloc);
+                            if (rec.den.isOne()) {
+                                try x_scaled[i].mul(alloc, &rec.num, &col_lcm);
+                            } else if (col_lcm.isOne()) {
+                                try col_lcm.set(alloc, &rec.den);
+                                for (0..i) |prev| {
+                                    if (!x_scaled[prev].isZero()) try x_scaled[prev].mul(alloc, &x_scaled[prev], &col_lcm);
+                                }
+                                try x_scaled[i].set(alloc, &rec.num);
+                            } else {
+                                try g_tmp.gcd(alloc, &col_lcm, &rec.den);
+                                scale_prev.divExact(alloc, &rec.den, &g_tmp) catch unreachable;
+                                if (!scale_prev.isOne()) {
+                                    try col_lcm.mul(alloc, &col_lcm, &scale_prev);
+                                    for (0..i) |prev| {
+                                        if (!x_scaled[prev].isZero()) try x_scaled[prev].mul(alloc, &x_scaled[prev], &scale_prev);
+                                    }
+                                }
+                                scale_prev.divExact(alloc, &col_lcm, &rec.den) catch unreachable;
+                                try x_scaled[i].mul(alloc, &rec.num, &scale_prev);
+                            }
+                        } else {
+                            rec_ok = false;
+                            break;
+                        }
                     }
                 }
-                if (!hit_fast) {
-                    const rec = (try wangReconstruct(alloc, &x_mod[i], &p_pow, &bound_n, &bound_d)) orelse return null;
-                    sol_rats[i * k + col] = rec;
-                    if (!rec.den.isOne()) try col_lcm.lcm(alloc, &col_lcm, &rec.den);
+                if (!rec_ok) {
+                    if (is_final) return null;
+                    continue;
                 }
-            }
 
-            // Exact verification: A_int * (col_lcm * x_col) == col_lcm * b_col.
-            var lhs_acc = IntegerCoeff.zero;
-            defer lhs_acc.deinit(alloc);
-            var rhs_chk = IntegerCoeff.zero;
-            defer rhs_chk.deinit(alloc);
-            var scaled_x = IntegerCoeff.zero;
-            defer scaled_x.deinit(alloc);
-
-            for (0..n) |i| {
-                try lhs_acc.setI64(alloc, 0);
-                const row_off = i * n;
-                for (0..n) |j| {
-                    const xj = &sol_rats[j * k + col];
-                    if (xj.isZero() or a_int.data[row_off + j].isZero()) continue;
-                    scaled_x.divExact(alloc, &col_lcm, &xj.den) catch unreachable;
-                    try scaled_x.mul(alloc, &scaled_x, &xj.num);
-                    try lhs_acc.addMul(alloc, &a_int.data[row_off + j], &scaled_x);
+                // On final step with `col_lcm <= bound_d`, Hadamard + Wang uniqueness strictly proves
+                // `x_scaled / col_lcm` is the unique exact solution (skipping O(n^2) bigint verify!).
+                var verified = is_final and (col_lcm.order(&bound_d) != .gt);
+                if (!verified) {
+                    verified = true;
+                    for (0..n) |i| {
+                        try lhs_acc.setI64(alloc, 0);
+                        const row_off = i * n;
+                        for (0..n) |j| {
+                            if (x_scaled[j].isZero() or a_int.data[row_off + j].isZero()) continue;
+                            try lhs_acc.addMul(alloc, &a_int.data[row_off + j], &x_scaled[j]);
+                        }
+                        try rhs_chk.mul(alloc, &b_int.data[i * k + col], &col_lcm);
+                        if (!lhs_acc.eql(&rhs_chk)) {
+                            verified = false;
+                            break;
+                        }
+                    }
                 }
-                try rhs_chk.mul(alloc, &b_int.data[i * k + col], &col_lcm);
-                if (!lhs_acc.eql(&rhs_chk)) return null;
+                if (verified) {
+                    for (0..n) |i| try col_nums[i * k + col].set(alloc, &x_scaled[i]);
+                    try col_dens[col].set(alloc, &col_lcm);
+                    if (shared_lcm.isOne() and !col_lcm.isOne()) {
+                        try shared_lcm.set(alloc, &col_lcm);
+                    } else if (!col_lcm.isOne() and !shared_lcm.eql(&col_lcm)) {
+                        try shared_lcm.lcm(alloc, &shared_lcm, &col_lcm);
+                    }
+                    solved_col = true;
+                    break;
+                }
+                if (is_final) return null;
             }
+            if (!solved_col) return null;
         }
 
-        const out_mat = fromRationalSlice(alloc, n, k, sol_rats) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
-        };
-        return out_mat;
+        // Combine column denominators into a single shared matrix denominator.
+        var total_den = IntegerCoeff.one;
+        errdefer total_den.deinit(alloc);
+        for (0..k) |col| {
+            if (!col_dens[col].isOne()) try total_den.lcm(alloc, &total_den, &col_dens[col]);
+        }
+        var num_mat = try MatInt.initZero(alloc, n, k);
+        errdefer num_mat.deinit(alloc);
+        var scale_c = IntegerCoeff.zero;
+        defer scale_c.deinit(alloc);
+        for (0..k) |col| {
+            const same_den = col_dens[col].eql(&total_den);
+            if (!same_den) scale_c.divExact(alloc, &total_den, &col_dens[col]) catch unreachable;
+            for (0..n) |i| {
+                const v = &col_nums[i * k + col];
+                if (v.isZero()) continue;
+                if (same_den) {
+                    try num_mat.data[i * k + col].set(alloc, v);
+                } else {
+                    try num_mat.data[i * k + col].mul(alloc, v, &scale_c);
+                }
+            }
+        }
+        return try fromNumDenCanonical(alloc, &num_mat, &total_den);
     }
 
     /// Solve linear system `self * X = rhs` over `Q`.
@@ -747,6 +957,13 @@ pub const Rational = struct {
         const m = self.num.rows;
         const n = self.num.cols;
         const k = rhs.num.cols;
+
+        // Fast path: when both denominators are 1, avoid copying and per-row GCD scans before Dixon!
+        if (self.den.isOne() and rhs.den.isOne() and m == n and n >= 4) {
+            if (try trySolveDixon(alloc, &self.num, &rhs.num)) |sol_mat| {
+                return .{ .unique = sol_mat };
+            }
+        }
 
         // Clear shared denominators and strip per-row integer GCDs (huge win on Hilbert & rational systems!).
         var g = IntegerCoeff.zero;
