@@ -545,6 +545,575 @@ pub const Integer = struct {
     }
 
     // -------------------------------------------------------------------------
+    // Packed 64-bit Monomial Key Helpers (Fast Path for mul & divExact)
+    // -------------------------------------------------------------------------
+
+    const PackedKeyInfo = struct {
+        nv: usize,
+        order: MonomialOrder,
+        bits: u6,
+        field_mask: u64,
+        xor_mask: u64,
+        guard_mask: u64,
+
+        /// Return packed 64-bit key descriptor if all fields fit in `u64`, else `null`.
+        fn init(nv: usize, order: MonomialOrder, max_val: u64, need_guard_bit: bool) ?PackedKeyInfo {
+            if (nv == 0) return null;
+            const n_fields: usize = if (order == .lex) nv else nv + 1;
+            if (n_fields > 64) return null;
+            const min_bits: usize = if (max_val == 0) 1 else (64 - @as(usize, @clz(max_val)));
+            const req_bits: usize = min_bits + @intFromBool(need_guard_bit);
+            const avail: usize = 64 / n_fields;
+            if (avail < req_bits) return null;
+            const bits_usize: usize = @min(avail, 63);
+            if (bits_usize < req_bits) return null;
+            const bits: u6 = @intCast(bits_usize);
+            const field_mask: u64 = (@as(u64, 1) << bits) - 1;
+            const xor_mask: u64 = if (order == .degrevlex)
+                (@as(u64, 1) << @intCast(nv * bits_usize)) - 1
+            else
+                0;
+            var guard_mask: u64 = 0;
+            if (need_guard_bit) {
+                for (0..n_fields) |f| {
+                    guard_mask |= @as(u64, 1) << @intCast(f * bits_usize + (bits_usize - 1));
+                }
+            }
+            return .{
+                .nv = nv,
+                .order = order,
+                .bits = bits,
+                .field_mask = field_mask,
+                .xor_mask = xor_mask,
+                .guard_mask = guard_mask,
+            };
+        }
+
+        /// Pack term `t` of `poly` into additive raw `u64` form (`raw(a + b) == raw(a) + raw(b)`).
+        inline fn packTerm(self: PackedKeyInfo, poly: *const Integer, t: usize) u64 {
+            const b: usize = self.bits;
+            switch (self.order) {
+                .lex => {
+                    var raw: u64 = 0;
+                    for (0..self.nv) |v| {
+                        raw = (raw << self.bits) | poly.expAt(t, v);
+                    }
+                    return raw;
+                },
+                .deglex => {
+                    var tot: u64 = 0;
+                    var raw: u64 = 0;
+                    for (0..self.nv) |v| {
+                        const e = poly.expAt(t, v);
+                        tot += e;
+                        raw = (raw << self.bits) | e;
+                    }
+                    return raw | (tot << @intCast(self.nv * b));
+                },
+                .degrevlex => {
+                    var tot: u64 = 0;
+                    var raw: u64 = 0;
+                    var v: usize = self.nv;
+                    while (v > 0) {
+                        v -= 1;
+                        const e = poly.expAt(t, v);
+                        tot += e;
+                        raw = (raw << self.bits) | e;
+                    }
+                    return raw | (tot << @intCast(self.nv * b));
+                },
+            }
+        }
+
+        /// Pack an explicit exponent slice `exps[0..nv]` and total degree `tot` into raw `u64` form.
+        inline fn packSlice(self: PackedKeyInfo, exps: []const u64, tot: u64) u64 {
+            const b: usize = self.bits;
+            switch (self.order) {
+                .lex => {
+                    var raw: u64 = 0;
+                    for (0..self.nv) |v| raw = (raw << self.bits) | exps[v];
+                    return raw;
+                },
+                .deglex => {
+                    var raw: u64 = 0;
+                    for (0..self.nv) |v| raw = (raw << self.bits) | exps[v];
+                    return raw | (tot << @intCast(self.nv * b));
+                },
+                .degrevlex => {
+                    var raw: u64 = 0;
+                    var v: usize = self.nv;
+                    while (v > 0) {
+                        v -= 1;
+                        raw = (raw << self.bits) | exps[v];
+                    }
+                    return raw | (tot << @intCast(self.nv * b));
+                },
+            }
+        }
+
+        /// Convert raw additive key into comparable order key (`ordKey(x) > ordKey(y) <=> x > y`).
+        inline fn toOrdKey(self: PackedKeyInfo, raw: u64) u64 {
+            return raw ^ self.xor_mask;
+        }
+
+        /// Recover raw additive key from order key.
+        inline fn fromOrdKey(self: PackedKeyInfo, ord_key: u64) u64 {
+            return ord_key ^ self.xor_mask;
+        }
+
+        /// Unpack raw key directly into `out_buf` at term index `t` with width `width`.
+        inline fn unpackToBuf(self: PackedKeyInfo, raw: u64, out_buf: []u8, width: ExpWidth, t: usize) void {
+            const b: usize = self.bits;
+            switch (self.order) {
+                .lex, .deglex => {
+                    for (0..self.nv) |v| {
+                        const shift: u6 = @intCast((self.nv - 1 - v) * b);
+                        const e = (raw >> shift) & self.field_mask;
+                        ord.writeExp(out_buf, width, self.nv, t, v, e);
+                    }
+                },
+                .degrevlex => {
+                    for (0..self.nv) |v| {
+                        const shift: u6 = @intCast(v * b);
+                        const e = (raw >> shift) & self.field_mask;
+                        ord.writeExp(out_buf, width, self.nv, t, v, e);
+                    }
+                },
+            }
+        }
+    };
+
+    const FastHeapNode = struct {
+        key: u64,
+        a_idx: u32,
+        b_idx: u32,
+    };
+
+    inline fn fastHeapSiftDown(items: []FastHeapNode, start: usize, item: FastHeapNode) void {
+        const len_h = items.len;
+        var idx = start;
+        while (true) {
+            const l = 2 * idx + 1;
+            if (l >= len_h) break;
+            var best = l;
+            const r = l + 1;
+            if (r < len_h and items[r].key > items[l].key) best = r;
+            if (items[best].key <= item.key) break;
+            items[idx] = items[best];
+            idx = best;
+        }
+        items[idx] = item;
+    }
+
+    inline fn fastHeapPush(heap: *std.ArrayList(FastHeapNode), alloc: Allocator, item: FastHeapNode) Allocator.Error!void {
+        try heap.append(alloc, item);
+        var idx = heap.items.len - 1;
+        while (idx > 0) {
+            const parent = (idx - 1) >> 1;
+            if (item.key > heap.items[parent].key) {
+                heap.items[idx] = heap.items[parent];
+                idx = parent;
+            } else break;
+        }
+        heap.items[idx] = item;
+    }
+
+    /// Ultra-fast dense mixed-radix `i128` array accumulator multiplication when the monomial
+    /// bounding box is compact (`grid_size <= 32768` and `grid_size <= 8 * m * n`).
+    /// Emits terms in exact canonical `lex`, `deglex`, or `degrevlex` order with zero sorting.
+    fn mulFastDenseI128(
+        a: *const Integer,
+        b: *const Integer,
+        alloc: Allocator,
+        width: ExpWidth,
+        B: []const usize,
+        grid_size: usize,
+        max_tot: usize,
+    ) Error!Integer {
+        const m = a.coeffs.len;
+        const n = b.coeffs.len;
+        const nv: usize = a.nvars;
+        const stride = nv * width.byteSize();
+
+        var step: [16]usize = @splat(0);
+        if (a.order == .degrevlex) {
+            step[0] = 1;
+            for (1..nv) |v| step[v] = step[v - 1] * B[v - 1];
+        } else {
+            step[nv - 1] = 1;
+            var v: usize = nv - 1;
+            while (v > 0) {
+                v -= 1;
+                step[v] = step[v + 1] * B[v + 1];
+            }
+        }
+
+        const a_idx = try alloc.alloc(usize, m);
+        defer alloc.free(a_idx);
+        const a_c = try alloc.alloc(i64, m);
+        defer alloc.free(a_c);
+        for (0..m) |i| {
+            var idx: usize = 0;
+            for (0..nv) |v| idx += @as(usize, @intCast(a.expAt(i, v))) * step[v];
+            a_idx[i] = idx;
+            a_c[i] = a.coeffs[i].smallVal();
+        }
+
+        const b_idx = try alloc.alloc(usize, n);
+        defer alloc.free(b_idx);
+        const b_c = try alloc.alloc(i64, n);
+        defer alloc.free(b_c);
+        for (0..n) |j| {
+            var idx: usize = 0;
+            for (0..nv) |v| idx += @as(usize, @intCast(b.expAt(j, v))) * step[v];
+            b_idx[j] = idx;
+            b_c[j] = b.coeffs[j].smallVal();
+        }
+
+        const acc = try alloc.alloc(i128, grid_size);
+        defer alloc.free(acc);
+        @memset(acc, 0);
+
+        for (0..m) |i| {
+            const ai_c: i128 = a_c[i];
+            const base = a_idx[i];
+            for (0..n) |j| {
+                acc[base + b_idx[j]] += ai_c * @as(i128, b_c[j]);
+            }
+        }
+
+        if (a.order == .lex) {
+            var nz_count: usize = 0;
+            for (acc) |v| {
+                if (v != 0) nz_count += 1;
+            }
+            if (nz_count == 0) return initZero(a.nvars, a.order);
+
+            const c_buf = try alloc.alloc(IntegerCoeff, nz_count);
+            @memset(c_buf, .zero);
+            errdefer freeCoeffSlice(alloc, c_buf);
+            const e_buf = try alloc.alloc(u8, nz_count * stride);
+            errdefer alloc.free(e_buf);
+
+            var pos: usize = 0;
+            var idx: usize = grid_size;
+            while (idx > 0) {
+                idx -= 1;
+                const val = acc[idx];
+                if (val == 0) continue;
+                c_buf[pos] = try IntegerCoeff.initInt(alloc, val);
+                var rem = idx;
+                var v: usize = nv;
+                while (v > 0) {
+                    v -= 1;
+                    const bv = B[v];
+                    ord.writeExp(e_buf, width, nv, pos, v, @intCast(rem % bv));
+                    rem /= bv;
+                }
+                pos += 1;
+            }
+            return .{
+                .nvars = a.nvars,
+                .order = a.order,
+                .exp_width = width,
+                .coeffs = c_buf,
+                .exps = e_buf,
+            };
+        }
+
+        // deglex or degrevlex: 1-pass counting-sort by total degree (zero comparison sort!).
+        const NzItem = struct { idx: u32, tot: u32 };
+        var nz: std.ArrayList(NzItem) = .empty;
+        defer nz.deinit(alloc);
+        try nz.ensureTotalCapacity(alloc, @min(grid_size, m + n + 32));
+
+        const counts = try alloc.alloc(usize, max_tot + 1);
+        defer alloc.free(counts);
+        @memset(counts, 0);
+
+        if (a.order == .degrevlex) {
+            for (0..grid_size) |idx| {
+                if (acc[idx] == 0) continue;
+                var rem = idx;
+                var tot: usize = 0;
+                for (0..nv) |v| {
+                    const bv = B[v];
+                    tot += rem % bv;
+                    rem /= bv;
+                }
+                counts[tot] += 1;
+                try nz.append(alloc, .{ .idx = @intCast(idx), .tot = @intCast(tot) });
+            }
+        } else {
+            var idx: usize = grid_size;
+            while (idx > 0) {
+                idx -= 1;
+                if (acc[idx] == 0) continue;
+                var rem = idx;
+                var tot: usize = 0;
+                var v: usize = nv;
+                while (v > 0) {
+                    v -= 1;
+                    const bv = B[v];
+                    tot += rem % bv;
+                    rem /= bv;
+                }
+                counts[tot] += 1;
+                try nz.append(alloc, .{ .idx = @intCast(idx), .tot = @intCast(tot) });
+            }
+        }
+
+        const nz_count = nz.items.len;
+        if (nz_count == 0) return initZero(a.nvars, a.order);
+
+        // Compute bucket start offsets in DESCENDING total-degree order.
+        var running: usize = 0;
+        var t_deg: usize = max_tot + 1;
+        while (t_deg > 0) {
+            t_deg -= 1;
+            const c = counts[t_deg];
+            counts[t_deg] = running;
+            running += c;
+        }
+
+        const c_buf = try alloc.alloc(IntegerCoeff, nz_count);
+        @memset(c_buf, .zero);
+        errdefer freeCoeffSlice(alloc, c_buf);
+        const e_buf = try alloc.alloc(u8, nz_count * stride);
+        errdefer alloc.free(e_buf);
+
+        if (a.order == .degrevlex) {
+            for (nz.items) |it| {
+                const pos = counts[it.tot];
+                counts[it.tot] = pos + 1;
+                c_buf[pos] = try IntegerCoeff.initInt(alloc, acc[it.idx]);
+                var rem: usize = it.idx;
+                for (0..nv) |v| {
+                    const bv = B[v];
+                    ord.writeExp(e_buf, width, nv, pos, v, @intCast(rem % bv));
+                    rem /= bv;
+                }
+            }
+        } else {
+            for (nz.items) |it| {
+                const pos = counts[it.tot];
+                counts[it.tot] = pos + 1;
+                c_buf[pos] = try IntegerCoeff.initInt(alloc, acc[it.idx]);
+                var rem: usize = it.idx;
+                var v: usize = nv;
+                while (v > 0) {
+                    v -= 1;
+                    const bv = B[v];
+                    ord.writeExp(e_buf, width, nv, pos, v, @intCast(rem % bv));
+                    rem /= bv;
+                }
+            }
+        }
+
+        return .{
+            .nvars = a.nvars,
+            .order = a.order,
+            .exp_width = width,
+            .coeffs = c_buf,
+            .exps = e_buf,
+        };
+    }
+
+    fn mulFastPacked(
+        a: *const Integer,
+        b: *const Integer,
+        alloc: Allocator,
+        pki: PackedKeyInfo,
+        width: ExpWidth,
+    ) Error!Integer {
+        const m = a.coeffs.len;
+        const n = b.coeffs.len;
+        const nv = pki.nv;
+        const stride = nv * width.byteSize();
+
+        const a_raw = try alloc.alloc(u64, m);
+        defer alloc.free(a_raw);
+        const b_raw = try alloc.alloc(u64, n);
+        defer alloc.free(b_raw);
+        for (0..m) |i| a_raw[i] = pki.packTerm(a, i);
+        for (0..n) |j| b_raw[j] = pki.packTerm(b, j);
+
+        // Check if inline i128 accumulation is provably overflow-free.
+        var all_small = true;
+        var max_a_bits: usize = 0;
+        for (a.coeffs) |*c| {
+            if (!c.isSmall()) {
+                all_small = false;
+                break;
+            }
+            const bl = c.bitLen();
+            if (bl > max_a_bits) max_a_bits = bl;
+        }
+        var max_b_bits: usize = 0;
+        if (all_small) {
+            for (b.coeffs) |*c| {
+                if (!c.isSmall()) {
+                    all_small = false;
+                    break;
+                }
+                const bl = c.bitLen();
+                if (bl > max_b_bits) max_b_bits = bl;
+            }
+        }
+        const m_bits: usize = if (m <= 1) 0 else (64 - @as(usize, @clz(@as(u64, m - 1))));
+        const use_i128 = all_small and (max_a_bits + max_b_bits + m_bits <= 125);
+
+        var a_c_small: ?[]i64 = null;
+        defer if (a_c_small) |s| alloc.free(s);
+        var b_c_small: ?[]i64 = null;
+        defer if (b_c_small) |s| alloc.free(s);
+        if (use_i128) {
+            const ac = try alloc.alloc(i64, m);
+            errdefer alloc.free(ac);
+            const bc = try alloc.alloc(i64, n);
+            for (a.coeffs, 0..) |c, i| ac[i] = c.smallVal();
+            for (b.coeffs, 0..) |c, j| bc[j] = c.smallVal();
+            a_c_small = ac;
+            b_c_small = bc;
+        }
+
+        // Lazy-insert Monagan–Pearce heap: start with (0, 0), insert (i + 1, 0) when (i, 0) is popped.
+        var heap: std.ArrayList(FastHeapNode) = .empty;
+        defer heap.deinit(alloc);
+        try heap.ensureTotalCapacity(alloc, m);
+        heap.appendAssumeCapacity(.{
+            .key = pki.toOrdKey(a_raw[0] + b_raw[0]),
+            .a_idx = 0,
+            .b_idx = 0,
+        });
+
+        const init_cap = m + n;
+        var out_coeffs: std.ArrayList(IntegerCoeff) = .empty;
+        errdefer {
+            for (out_coeffs.items) |*c| c.deinit(alloc);
+            out_coeffs.deinit(alloc);
+        }
+        try out_coeffs.ensureTotalCapacity(alloc, init_cap);
+        var out_exps: std.ArrayList(u8) = .empty;
+        errdefer out_exps.deinit(alloc);
+        try out_exps.ensureTotalCapacity(alloc, init_cap * stride);
+
+        if (use_i128) {
+            const ac = a_c_small.?;
+            const bc = b_c_small.?;
+            while (heap.items.len > 0) {
+                const cur_key = heap.items[0].key;
+                var acc: i128 = 0;
+
+                while (heap.items.len > 0 and heap.items[0].key == cur_key) {
+                    const top = heap.items[0];
+                    const ai: usize = top.a_idx;
+                    const bi: usize = top.b_idx;
+                    acc += @as(i128, ac[ai]) * @as(i128, bc[bi]);
+
+                    const nb = bi + 1;
+                    if (nb < n) {
+                        fastHeapSiftDown(heap.items, 0, .{
+                            .key = pki.toOrdKey(a_raw[ai] + b_raw[nb]),
+                            .a_idx = top.a_idx,
+                            .b_idx = @intCast(nb),
+                        });
+                    } else {
+                        const last = heap.pop().?;
+                        if (heap.items.len > 0) {
+                            fastHeapSiftDown(heap.items, 0, last);
+                        }
+                    }
+                    if (bi == 0 and ai + 1 < m) {
+                        const na = ai + 1;
+                        try fastHeapPush(&heap, alloc, .{
+                            .key = pki.toOrdKey(a_raw[na] + b_raw[0]),
+                            .a_idx = @intCast(na),
+                            .b_idx = 0,
+                        });
+                    }
+                }
+
+                if (acc != 0) {
+                    const t = out_coeffs.items.len;
+                    try out_exps.resize(alloc, (t + 1) * stride);
+                    pki.unpackToBuf(pki.fromOrdKey(cur_key), out_exps.items, width, t);
+                    const c_val = try IntegerCoeff.initInt(alloc, acc);
+                    errdefer {
+                        var cv = c_val;
+                        cv.deinit(alloc);
+                    }
+                    try out_coeffs.append(alloc, c_val);
+                }
+            }
+        } else {
+            var acc = IntegerCoeff.zero;
+            defer acc.deinit(alloc);
+            while (heap.items.len > 0) {
+                const cur_key = heap.items[0].key;
+                try acc.setI64(alloc, 0);
+
+                while (heap.items.len > 0 and heap.items[0].key == cur_key) {
+                    const top = heap.items[0];
+                    const ai: usize = top.a_idx;
+                    const bi: usize = top.b_idx;
+                    try acc.addMul(alloc, &a.coeffs[ai], &b.coeffs[bi]);
+
+                    const nb = bi + 1;
+                    if (nb < n) {
+                        fastHeapSiftDown(heap.items, 0, .{
+                            .key = pki.toOrdKey(a_raw[ai] + b_raw[nb]),
+                            .a_idx = top.a_idx,
+                            .b_idx = @intCast(nb),
+                        });
+                    } else {
+                        const last = heap.pop().?;
+                        if (heap.items.len > 0) {
+                            fastHeapSiftDown(heap.items, 0, last);
+                        }
+                    }
+                    if (bi == 0 and ai + 1 < m) {
+                        const na = ai + 1;
+                        try fastHeapPush(&heap, alloc, .{
+                            .key = pki.toOrdKey(a_raw[na] + b_raw[0]),
+                            .a_idx = @intCast(na),
+                            .b_idx = 0,
+                        });
+                    }
+                }
+
+                if (!acc.isZero()) {
+                    const t = out_coeffs.items.len;
+                    try out_exps.resize(alloc, (t + 1) * stride);
+                    pki.unpackToBuf(pki.fromOrdKey(cur_key), out_exps.items, width, t);
+                    const c_clone = try acc.clone(alloc);
+                    errdefer {
+                        var cc = c_clone;
+                        cc.deinit(alloc);
+                    }
+                    try out_coeffs.append(alloc, c_clone);
+                }
+            }
+        }
+
+        if (out_coeffs.items.len == 0) {
+            out_coeffs.deinit(alloc);
+            out_exps.deinit(alloc);
+            return initZero(a.nvars, a.order);
+        }
+        const c_slice = try out_coeffs.toOwnedSlice(alloc);
+        errdefer freeCoeffSlice(alloc, c_slice);
+        const e_slice = try out_exps.toOwnedSlice(alloc);
+        return .{
+            .nvars = a.nvars,
+            .order = a.order,
+            .exp_width = width,
+            .coeffs = c_slice,
+            .exps = e_slice,
+        };
+    }
+
+    // -------------------------------------------------------------------------
     // Monagan–Pearce Binary-Heap Sparse Multiplication
     // -------------------------------------------------------------------------
 
@@ -628,6 +1197,90 @@ pub const Integer = struct {
 
         const m = a.coeffs.len;
         const n = b.coeffs.len;
+
+        // Ultra-fast dense mixed-radix i128 accumulator when bounding box is compact.
+        if (nv >= 1 and nv <= 16) blk_dense: {
+            var all_small = true;
+            var max_a_bits: usize = 0;
+            for (a.coeffs) |*c| {
+                if (!c.isSmall()) {
+                    all_small = false;
+                    break;
+                }
+                const bl = c.bitLen();
+                if (bl > max_a_bits) max_a_bits = bl;
+            }
+            var max_b_bits: usize = 0;
+            if (all_small) {
+                for (b.coeffs) |*c| {
+                    if (!c.isSmall()) {
+                        all_small = false;
+                        break;
+                    }
+                    const bl = c.bitLen();
+                    if (bl > max_b_bits) max_b_bits = bl;
+                }
+            }
+            const m_bits: usize = if (m <= 1) 0 else (64 - @as(usize, @clz(@as(u64, m - 1))));
+            if (!all_small or max_a_bits + max_b_bits + m_bits > 125) break :blk_dense;
+
+            var deg_a: [16]u64 = @splat(0);
+            var deg_b: [16]u64 = @splat(0);
+            for (0..m) |i| {
+                for (0..nv) |v| {
+                    const e = a.expAt(i, v);
+                    if (e > deg_a[v]) deg_a[v] = e;
+                }
+            }
+            for (0..n) |j| {
+                for (0..nv) |v| {
+                    const e = b.expAt(j, v);
+                    if (e > deg_b[v]) deg_b[v] = e;
+                }
+            }
+            var B: [16]usize = @splat(1);
+            var grid_size: usize = 1;
+            var max_tot: usize = 0;
+            const max_grid: usize = @min(@as(usize, 32768), std.math.mul(usize, 8, std.math.mul(usize, m, n) catch 32768) catch 32768);
+            var ok = true;
+            for (0..nv) |v| {
+                const bv64 = deg_a[v] + deg_b[v] + 1;
+                if (bv64 > max_grid) {
+                    ok = false;
+                    break;
+                }
+                const bv: usize = @intCast(bv64);
+                B[v] = bv;
+                max_tot += bv - 1;
+                grid_size = std.math.mul(usize, grid_size, bv) catch {
+                    ok = false;
+                    break;
+                };
+                if (grid_size > max_grid) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok and grid_size > 0) {
+                return mulFastDenseI128(a, b, alloc, width, B[0..nv], grid_size, max_tot);
+            }
+        }
+
+        // Fast packed-u64 monomial key + inline i128 path (when exponents fit in 1 u64 word and indices fit u32).
+        if (m <= std.math.maxInt(u32) and n <= std.math.maxInt(u32)) {
+            const max_field: ?u64 = if (self.order == .lex)
+                max_sum
+            else blk: {
+                const ta = a.totalDegree() orelse 0;
+                const tb = b.totalDegree() orelse 0;
+                break :blk std.math.add(u64, ta, tb) catch null;
+            };
+            if (max_field) |mf| {
+                if (PackedKeyInfo.init(nv, self.order, mf, false)) |pki| {
+                    return mulFastPacked(a, b, alloc, pki, width);
+                }
+            }
+        }
 
         // Each row `i in 0..m` owns fixed slot `i` in `heap_exps` (zero reallocation during loop!).
         const heap_exps = try alloc.alloc(u64, m * nv);
@@ -728,6 +1381,231 @@ pub const Integer = struct {
         return result;
     }
 
+    fn divExactFastPacked(
+        self: *const Integer,
+        divisor: *const Integer,
+        alloc: Allocator,
+        pki: PackedKeyInfo,
+        q_bound_raw: u64,
+        width: ExpWidth,
+    ) Error!Integer {
+        const a_len = self.coeffs.len;
+        const b_len = divisor.coeffs.len;
+        const nv = pki.nv;
+        const stride = nv * width.byteSize();
+        const lc_d = &divisor.coeffs[0];
+
+        const a_ord = try alloc.alloc(u64, a_len);
+        defer alloc.free(a_ord);
+        for (0..a_len) |i| a_ord[i] = pki.toOrdKey(pki.packTerm(self, i));
+
+        const b_raw = try alloc.alloc(u64, b_len);
+        defer alloc.free(b_raw);
+        for (0..b_len) |j| b_raw[j] = pki.packTerm(divisor, j);
+        const b0_raw = b_raw[0];
+
+        // Check if inline i128 path can be used initially (auto-falls back to Integer if q coeffs grow).
+        var can_i128 = lc_d.isSmall();
+        var max_b_bits: usize = 0;
+        if (can_i128) {
+            for (self.coeffs) |*c| {
+                if (!c.isSmall()) {
+                    can_i128 = false;
+                    break;
+                }
+            }
+        }
+        if (can_i128) {
+            for (divisor.coeffs) |*c| {
+                if (!c.isSmall()) {
+                    can_i128 = false;
+                    break;
+                }
+                const bl = c.bitLen();
+                if (bl > max_b_bits) max_b_bits = bl;
+            }
+        }
+        const b_bits: usize = if (b_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, b_len - 1))));
+        if (max_b_bits + b_bits >= 123) can_i128 = false;
+        const max_q_bits_allowed: usize = if (can_i128) @min(@as(usize, 62), 123 - max_b_bits - b_bits) else 0;
+
+        var a_c_small: ?[]i64 = null;
+        defer if (a_c_small) |s| alloc.free(s);
+        var b_c_small: ?[]i64 = null;
+        defer if (b_c_small) |s| alloc.free(s);
+        if (can_i128) {
+            const ac = try alloc.alloc(i64, a_len);
+            errdefer alloc.free(ac);
+            const bc = try alloc.alloc(i64, b_len);
+            for (self.coeffs, 0..) |c, i| ac[i] = c.smallVal();
+            for (divisor.coeffs, 0..) |c, j| bc[j] = c.smallVal();
+            a_c_small = ac;
+            b_c_small = bc;
+        }
+        const lc_i64: i128 = if (can_i128) lc_d.smallVal() else 1;
+
+        const est_q = @max(@as(usize, 16), a_len / b_len + 16);
+        var q_coeffs: std.ArrayList(IntegerCoeff) = .empty;
+        errdefer {
+            for (q_coeffs.items) |*c| c.deinit(alloc);
+            q_coeffs.deinit(alloc);
+        }
+        try q_coeffs.ensureTotalCapacity(alloc, est_q);
+        var q_exps: std.ArrayList(u8) = .empty;
+        errdefer q_exps.deinit(alloc);
+        try q_exps.ensureTotalCapacity(alloc, est_q * stride);
+        var q_raws: std.ArrayList(u64) = .empty;
+        defer q_raws.deinit(alloc);
+        try q_raws.ensureTotalCapacity(alloc, est_q);
+        var q_small: std.ArrayList(i64) = .empty;
+        defer q_small.deinit(alloc);
+        if (can_i128) try q_small.ensureTotalCapacity(alloc, est_q);
+        var heap: std.ArrayList(FastHeapNode) = .empty;
+        defer heap.deinit(alloc);
+        try heap.ensureTotalCapacity(alloc, est_q);
+
+        var use_i128 = can_i128;
+        var val_big = IntegerCoeff.zero;
+        defer val_big.deinit(alloc);
+        var q_c_big = IntegerCoeff.zero;
+        defer q_c_big.deinit(alloc);
+
+        var a_idx: usize = 0;
+        while (a_idx < a_len or heap.items.len > 0) {
+            const cur_ord: u64 = if (a_idx < a_len) blk: {
+                if (heap.items.len == 0 or a_ord[a_idx] >= heap.items[0].key) break :blk a_ord[a_idx];
+                break :blk heap.items[0].key;
+            } else heap.items[0].key;
+
+            if (use_i128) {
+                const ac = a_c_small.?;
+                const bc = b_c_small.?;
+                var val: i128 = 0;
+                if (a_idx < a_len and a_ord[a_idx] == cur_ord) {
+                    val = ac[a_idx];
+                    a_idx += 1;
+                }
+                while (heap.items.len > 0 and heap.items[0].key == cur_ord) {
+                    const top = heap.items[0];
+                    const qi: usize = top.a_idx;
+                    const bi: usize = top.b_idx;
+                    val -= @as(i128, q_small.items[qi]) * @as(i128, bc[bi]);
+                    const nb = bi + 1;
+                    if (nb < b_len) {
+                        fastHeapSiftDown(heap.items, 0, .{
+                            .key = pki.toOrdKey(q_raws.items[qi] + b_raw[nb]),
+                            .a_idx = top.a_idx,
+                            .b_idx = @intCast(nb),
+                        });
+                    } else {
+                        const last = heap.pop().?;
+                        if (heap.items.len > 0) fastHeapSiftDown(heap.items, 0, last);
+                    }
+                }
+                if (val == 0) continue;
+
+                const cur_raw = pki.fromOrdKey(cur_ord);
+                const diff = (cur_raw | pki.guard_mask) -% b0_raw;
+                if ((diff & pki.guard_mask) != pki.guard_mask) return error.NonExactDivision;
+                const q_raw = diff & ~pki.guard_mask;
+                const bnd_chk = (q_bound_raw | pki.guard_mask) -% q_raw;
+                if ((bnd_chk & pki.guard_mask) != pki.guard_mask) return error.NonExactDivision;
+
+                if (@rem(val, lc_i64) != 0) return error.NonExactDivision;
+                const qc_128 = @divTrunc(val, lc_i64);
+
+                const new_q_idx = q_coeffs.items.len;
+                try q_exps.resize(alloc, (new_q_idx + 1) * stride);
+                pki.unpackToBuf(q_raw, q_exps.items, width, new_q_idx);
+                try q_raws.append(alloc, q_raw);
+
+                const qc_int = try IntegerCoeff.initInt(alloc, qc_128);
+                errdefer {
+                    var tmp = qc_int;
+                    tmp.deinit(alloc);
+                }
+                try q_coeffs.append(alloc, qc_int);
+
+                if (qc_int.isSmall() and qc_int.bitLen() <= max_q_bits_allowed) {
+                    try q_small.append(alloc, qc_int.smallVal());
+                } else {
+                    use_i128 = false;
+                }
+
+                try fastHeapPush(&heap, alloc, .{
+                    .key = pki.toOrdKey(q_raw + b_raw[1]),
+                    .a_idx = @intCast(new_q_idx),
+                    .b_idx = 1,
+                });
+            } else {
+                try val_big.setI64(alloc, 0);
+                if (a_idx < a_len and a_ord[a_idx] == cur_ord) {
+                    try val_big.set(alloc, &self.coeffs[a_idx]);
+                    a_idx += 1;
+                }
+                while (heap.items.len > 0 and heap.items[0].key == cur_ord) {
+                    const top = heap.items[0];
+                    const qi: usize = top.a_idx;
+                    const bi: usize = top.b_idx;
+                    try val_big.subMul(alloc, &q_coeffs.items[qi], &divisor.coeffs[bi]);
+                    const nb = bi + 1;
+                    if (nb < b_len) {
+                        fastHeapSiftDown(heap.items, 0, .{
+                            .key = pki.toOrdKey(q_raws.items[qi] + b_raw[nb]),
+                            .a_idx = top.a_idx,
+                            .b_idx = @intCast(nb),
+                        });
+                    } else {
+                        const last = heap.pop().?;
+                        if (heap.items.len > 0) fastHeapSiftDown(heap.items, 0, last);
+                    }
+                }
+                if (val_big.isZero()) continue;
+
+                const cur_raw = pki.fromOrdKey(cur_ord);
+                const diff = (cur_raw | pki.guard_mask) -% b0_raw;
+                if ((diff & pki.guard_mask) != pki.guard_mask) return error.NonExactDivision;
+                const q_raw = diff & ~pki.guard_mask;
+                const bnd_chk = (q_bound_raw | pki.guard_mask) -% q_raw;
+                if ((bnd_chk & pki.guard_mask) != pki.guard_mask) return error.NonExactDivision;
+
+                try q_c_big.divExactChecked(alloc, &val_big, lc_d);
+                const new_q_idx = q_coeffs.items.len;
+                try q_exps.resize(alloc, (new_q_idx + 1) * stride);
+                pki.unpackToBuf(q_raw, q_exps.items, width, new_q_idx);
+                try q_raws.append(alloc, q_raw);
+                const q_clone = try q_c_big.clone(alloc);
+                errdefer {
+                    var tmp = q_clone;
+                    tmp.deinit(alloc);
+                }
+                try q_coeffs.append(alloc, q_clone);
+
+                try fastHeapPush(&heap, alloc, .{
+                    .key = pki.toOrdKey(q_raw + b_raw[1]),
+                    .a_idx = @intCast(new_q_idx),
+                    .b_idx = 1,
+                });
+            }
+        }
+
+        if (q_coeffs.items.len == 0) {
+            q_coeffs.deinit(alloc);
+            q_exps.deinit(alloc);
+            return initZero(self.nvars, self.order);
+        }
+        const c_slice = try q_coeffs.toOwnedSlice(alloc);
+        errdefer freeCoeffSlice(alloc, c_slice);
+        const e_slice = try q_exps.toOwnedSlice(alloc);
+        return .{
+            .nvars = self.nvars,
+            .order = self.order,
+            .exp_width = width,
+            .coeffs = c_slice,
+            .exps = e_slice,
+        };
+    }
+
     // -------------------------------------------------------------------------
     // Monagan–Pearce Heap Sparse Exact Division
     // -------------------------------------------------------------------------
@@ -767,6 +1645,45 @@ pub const Integer = struct {
                 .coeffs = c_buf,
                 .exps = e_buf,
             };
+        }
+
+        // Fast packed-u64 SWAR exact division (checks per-variable degree bounds up front).
+        if (nv >= 1 and nv <= 63 and self.coeffs.len <= std.math.maxInt(u32) and divisor.coeffs.len <= std.math.maxInt(u32)) {
+            var deg_a: [64]u64 = @splat(0);
+            var deg_b: [64]u64 = @splat(0);
+            var tot_a: u64 = 0;
+            var tot_b: u64 = 0;
+            var max_exp_a: u64 = 0;
+            for (0..self.coeffs.len) |t| {
+                var s: u64 = 0;
+                for (0..nv) |v| {
+                    const e = self.expAt(t, v);
+                    if (e > deg_a[v]) deg_a[v] = e;
+                    if (e > max_exp_a) max_exp_a = e;
+                    s +|= e;
+                }
+                if (s > tot_a) tot_a = s;
+            }
+            for (0..divisor.coeffs.len) |t| {
+                var s: u64 = 0;
+                for (0..nv) |v| {
+                    const e = divisor.expAt(t, v);
+                    if (e > deg_b[v]) deg_b[v] = e;
+                    s +|= e;
+                }
+                if (s > tot_b) tot_b = s;
+            }
+            if (tot_a < tot_b) return error.NonExactDivision;
+            var q_bnd: [64]u64 = @splat(0);
+            for (0..nv) |v| {
+                if (deg_a[v] < deg_b[v]) return error.NonExactDivision;
+                q_bnd[v] = deg_a[v] - deg_b[v];
+            }
+            const max_field: u64 = if (self.order == .lex) max_exp_a else tot_a;
+            if (PackedKeyInfo.init(nv, self.order, max_field, true)) |pki| {
+                const q_bound_raw = pki.packSlice(q_bnd[0..nv], tot_a - tot_b);
+                return divExactFastPacked(self, divisor, alloc, pki, q_bound_raw, self.exp_width);
+            }
         }
 
         // General Monagan–Pearce heap exact division.
