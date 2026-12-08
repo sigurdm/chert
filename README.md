@@ -1,8 +1,8 @@
 # chert
 
-`chert` (`0.1.0-dev`) is a clean-room exact computer algebra kernel written from scratch in Zig on top of [`lump`](https://github.com/sigurdmeldgaard/lump). It provides a pure-Zig algebraic library (zero `libc`) plus a narrow, opaque-handle C ABI (`include/chert.h`) designed for FFI consumers such as Dart (`dart:ffi` / `scientific_dart`).
+`chert` (`0.1.0-dev`) is an exact computer algebra kernel written in Zig on top of [`lump`](https://github.com/sigurdmeldgaard/lump). It provides a pure-Zig algebraic library (zero `libc`) plus a narrow, opaque-handle C ABI (`include/chert.h`) designed for FFI consumers such as Dart (`dart:ffi` / `scientific_dart`).
 
-It is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) with zero GPL/LGPL dependencies (see [CLEANROOM.md](CLEANROOM.md)).
+`chert` is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) with no copyleft dependencies. It defines its own Zig and C APIs rather than mirroring FLINT's interface, and was developed from textbook algorithms with heavy assistance from AI coding agents, without inspecting copyleft CAS source code, and is verified via black-box differential testing (see [CLEANROOM.md](CLEANROOM.md)).
 
 ## Implemented Architecture (v0.1.0)
 

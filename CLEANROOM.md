@@ -1,9 +1,13 @@
-# Clean-Room Policy
+# Development & Source-Isolation Policy
 
-`chert` is an independent, clean-room computer algebra kernel written from
-scratch in Zig on top of [`lump`](https://github.com/sigurdmeldgaard/lump). It
-is dual-licensed under `MIT OR Apache-2.0` and must remain completely free of
-copyleft-derived code.
+`chert` is an independent computer algebra kernel written in Zig on top of
+[`lump`](https://github.com/sigurdmeldgaard/lump), dual-licensed under
+`MIT OR Apache-2.0`.
+
+> **Note on AI-assisted development:** This codebase was developed with heavy
+> assistance from AI coding agents operating under the source-isolation rules
+> below (no direct inspection of FLINT or other copyleft CAS source code,
+> headers, tests, or tuning tables).
 
 Unlike `lump` (which implements a drop-in GMP C ABI), **`chert` defines its own
 native Zig API and its own narrow FFI-friendly C ABI (`chert.h`)**. It does not
