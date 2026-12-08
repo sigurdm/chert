@@ -8,14 +8,16 @@
 //! - Value-returning primary API with explicit `std.mem.Allocator` and full OOM safety.
 
 const std = @import("std");
-const lump = @import("lump");
 const Allocator = std.mem.Allocator;
 const Modulus = @import("../Modulus.zig").Modulus;
 const Integer = @import("../Integer.zig").Integer;
 const primes = @import("../primes.zig");
+const ntt = @import("ntt.zig");
 
-const karatsuba_threshold: usize = 24;
-const kronecker_threshold: usize = 48;
+const karatsuba_threshold: usize = 32;
+const ntt_threshold_1p: usize = 64;
+const ntt_threshold_3p: usize = 128;
+const newton_div_threshold: usize = 96;
 
 /// Dense univariate polynomial over `Z / mZ` (`chert.polynomial.Modular`).
 pub const Modular = struct {
@@ -137,6 +139,14 @@ pub const Modular = struct {
         return .{ .mod = mod, .coeffs = shrunk };
     }
 
+    fn fromSliceCanonical(alloc: Allocator, mod: Modulus, raw: []const u64) Allocator.Error!Modular {
+        var len = raw.len;
+        while (len > 0 and raw[len - 1] == 0) len -= 1;
+        if (len == 0) return initZero(mod);
+        const buf = try alloc.dupe(u64, raw[0..len]);
+        return .{ .mod = mod, .coeffs = buf };
+    }
+
     // -------------------------------------------------------------------------
     // Queries & comparison
     // -------------------------------------------------------------------------
@@ -204,7 +214,8 @@ pub const Modular = struct {
         if (s == 1) return self.clone(alloc);
         const buf = try alloc.alloc(u64, self.coeffs.len);
         errdefer alloc.free(buf);
-        for (self.coeffs, 0..) |c, i| buf[i] = self.mod.mul(c, s);
+        const sp = self.mod.initPrecon(s);
+        for (self.coeffs, 0..) |c, i| buf[i] = self.mod.mulPrecon(c, sp);
         return fromOwnedNormalized(alloc, self.mod, buf);
     }
 
@@ -268,101 +279,118 @@ pub const Modular = struct {
     }
 
     // -------------------------------------------------------------------------
-    // Multiplication (Schoolbook + Karatsuba)
+    // Multiplication (Delayed-Reduction Schoolbook + Flat-Scratch Karatsuba + 62-bit NTT)
     // -------------------------------------------------------------------------
 
+    inline fn reduceU192(mod: Modulus, hi: u64, lo: u128) u64 {
+        if (hi == 0) return mod.reduceU128(lo);
+        const lo_hi: u64 = @truncate(lo >> 64);
+        const lo_lo: u64 = @truncate(lo);
+        var r = mod.reduceU64(hi);
+        r = mod.reduceU128((@as(u128, r) << 64) | lo_hi);
+        return mod.reduceU128((@as(u128, r) << 64) | lo_lo);
+    }
+
     fn mulSchoolbook(mod: Modulus, dst: []u64, a: []const u64, b: []const u64) void {
-        @memset(dst, 0);
-        for (a, 0..) |ai, i| {
-            if (ai == 0) continue;
-            for (b, 0..) |bj, j| {
-                dst[i + j] = mod.addMul(dst[i + j], ai, bj);
-            }
-        }
-    }
-
-    inline fn writeU64AtBit(limbs: []u64, bit_pos: usize, w: u64) void {
-        if (w == 0) return;
-        const wi = bit_pos >> 6;
-        const sh: u6 = @intCast(bit_pos & 63);
-        limbs[wi] |= w << sh;
-        if (sh != 0) {
-            limbs[wi + 1] |= w >> @intCast(64 - @as(u7, sh));
-        }
-    }
-
-    fn mulKroneckerMod(alloc: Allocator, mod: Modulus, dst: []u64, a: []const u64, b: []const u64) Allocator.Error!void {
         if (mod.m == 1) {
             @memset(dst, 0);
             return;
         }
-        const m_bits: usize = 64 - @as(usize, @clz(mod.m));
-        const min_len = @min(a.len, b.len);
-        const sum_bits: usize = if (min_len <= 1) 1 else (64 - @as(usize, @clz(@as(u64, min_len - 1))) + 1);
-        const stride_bits: usize = 2 * m_bits + sum_bits;
-        std.debug.assert(stride_bits <= 192);
+        const alen = a.len;
+        const blen = b.len;
+        const out_len = alen + blen - 1;
+        const min_len = @min(alen, blen);
 
-        const a_words = (a.len * stride_bits + 63) / 64 + 1;
-        const b_words = (b.len * stride_bits + 63) / 64 + 1;
-        const a_limbs = try alloc.alloc(u64, a_words);
-        defer alloc.free(a_limbs);
-        @memset(a_limbs, 0);
-        for (a, 0..) |c, i| writeU64AtBit(a_limbs, i * stride_bits, c);
-
-        const b_limbs = try alloc.alloc(u64, b_words);
-        defer alloc.free(b_limbs);
-        @memset(b_limbs, 0);
-        for (b, 0..) |c, i| writeU64AtBit(b_limbs, i * stride_bits, c);
-
-        var au = a_limbs.len;
-        while (au > 0 and a_limbs[au - 1] == 0) au -= 1;
-        var bu = b_limbs.len;
-        while (bu > 0 and b_limbs[bu - 1] == 0) bu -= 1;
-        if (au == 0 or bu == 0) {
-            @memset(dst, 0);
+        // Fast path: (m-1)^2 * min_len < 2^128 -> single u128 accumulator per output coefficient!
+        const fits_u128 = (mod.m <= (@as(u64, 1) << 60) and min_len <= 255) or
+            (mod.m <= (@as(u64, 1) << 32) and min_len <= 65535);
+        if (fits_u128) {
+            for (0..out_len) |k| {
+                const i_lo: usize = if (k >= blen) k - blen + 1 else 0;
+                const i_hi: usize = @min(k + 1, alen);
+                var acc: u128 = 0;
+                var i = i_lo;
+                while (i < i_hi) : (i += 1) {
+                    acc += @as(u128, a[i]) * @as(u128, b[k - i]);
+                }
+                dst[k] = mod.reduceU128(acc);
+            }
             return;
         }
 
-        var a_big = lump.Int.zero;
-        defer a_big.deinit(alloc);
-        try a_big.setLimbs(alloc, a_limbs[0..au], false);
-
-        var b_big = lump.Int.zero;
-        defer b_big.deinit(alloc);
-        try b_big.setLimbs(alloc, b_limbs[0..bu], false);
-
-        var prod_big = lump.Int.zero;
-        defer prod_big.deinit(alloc);
-        try prod_big.mul(alloc, &a_big, &b_big);
-
-        const p_limbs = prod_big.limbs();
-        const n_words = (stride_bits + 63) / 64; // 1, 2, or 3
-        const top_rem: usize = stride_bits & 63;
-        const top_mask: u64 = if (top_rem == 0) ~@as(u64, 0) else (@as(u64, 1) << @intCast(top_rem)) - 1;
-
-        for (0..a.len + b.len - 1) |k| {
-            var ws = [3]u64{ 0, 0, 0 };
-            for (0..n_words) |wi_k| {
-                const pos = k * stride_bits + wi_k * 64;
-                const wi = pos >> 6;
-                const sh: u6 = @intCast(pos & 63);
-                var w: u64 = if (wi < p_limbs.len) p_limbs[wi] >> sh else 0;
-                if (sh != 0 and wi + 1 < p_limbs.len) {
-                    w |= p_limbs[wi + 1] << @intCast(64 - @as(u7, sh));
-                }
-                ws[wi_k] = w;
+        // General path: 192-bit accumulator per output coefficient (exact for every u64 modulus).
+        for (0..out_len) |k| {
+            const i_lo: usize = if (k >= blen) k - blen + 1 else 0;
+            const i_hi: usize = @min(k + 1, alen);
+            var acc_lo: u128 = 0;
+            var acc_hi: u64 = 0;
+            var i = i_lo;
+            while (i < i_hi) : (i += 1) {
+                const prod: u128 = @as(u128, a[i]) * @as(u128, b[k - i]);
+                const ov = @addWithOverflow(acc_lo, prod);
+                acc_lo = ov[0];
+                acc_hi += ov[1];
             }
-            ws[n_words - 1] &= top_mask;
-
-            var r: u64 = if (ws[2] != 0) mod.reduceU64(ws[2]) else 0;
-            if (r != 0 or ws[1] != 0) {
-                r = mod.reduceU128((@as(u128, r) << 64) | ws[1]);
-            }
-            dst[k] = mod.reduceU128((@as(u128, r) << 64) | ws[0]);
+            dst[k] = reduceU192(mod, acc_hi, acc_lo);
         }
     }
 
-    fn mulSlice(alloc: Allocator, mod: Modulus, dst: []u64, a: []const u64, b: []const u64) Allocator.Error!void {
+    fn mulLowSchoolbook(mod: Modulus, dst: []u64, a: []const u64, b: []const u64) void {
+        const n = dst.len;
+        if (n == 0 or mod.m == 1) {
+            @memset(dst, 0);
+            return;
+        }
+        const alen = @min(a.len, n);
+        const blen = @min(b.len, n);
+        const min_len = @min(alen, blen);
+        const fits_u128 = (mod.m <= (@as(u64, 1) << 60) and min_len <= 255) or
+            (mod.m <= (@as(u64, 1) << 32) and min_len <= 65535);
+        if (fits_u128) {
+            for (0..n) |k| {
+                const i_lo: usize = if (k >= blen) k - blen + 1 else 0;
+                const i_hi: usize = @min(k + 1, alen);
+                if (i_lo >= i_hi) {
+                    dst[k] = 0;
+                    continue;
+                }
+                var acc: u128 = 0;
+                var i = i_lo;
+                while (i < i_hi) : (i += 1) {
+                    acc += @as(u128, a[i]) * @as(u128, b[k - i]);
+                }
+                dst[k] = mod.reduceU128(acc);
+            }
+            return;
+        }
+        for (0..n) |k| {
+            const i_lo: usize = if (k >= blen) k - blen + 1 else 0;
+            const i_hi: usize = @min(k + 1, alen);
+            if (i_lo >= i_hi) {
+                dst[k] = 0;
+                continue;
+            }
+            var acc_lo: u128 = 0;
+            var acc_hi: u64 = 0;
+            var i = i_lo;
+            while (i < i_hi) : (i += 1) {
+                const prod: u128 = @as(u128, a[i]) * @as(u128, b[k - i]);
+                const ov = @addWithOverflow(acc_lo, prod);
+                acc_lo = ov[0];
+                acc_hi += ov[1];
+            }
+            dst[k] = reduceU192(mod, acc_hi, acc_lo);
+        }
+    }
+
+    fn karatsubaScratchSize(la: usize, lb: usize) usize {
+        const m = @max(la, lb);
+        if (m < karatsuba_threshold) return 0;
+        // Upper bound: geometric sum <= 4 * m + 64
+        return 4 * m + 128;
+    }
+
+    fn mulKaratsubaScratch(mod: Modulus, dst: []u64, a: []const u64, b: []const u64, scratch: []u64) void {
         if (a.len == 0 or b.len == 0) {
             @memset(dst, 0);
             return;
@@ -371,30 +399,21 @@ pub const Modular = struct {
             mulSchoolbook(mod, dst, a, b);
             return;
         }
-        if (a.len >= kronecker_threshold and b.len >= kronecker_threshold) {
-            return mulKroneckerMod(alloc, mod, dst, a, b);
+        if (a.len < b.len) {
+            mulKaratsubaScratch(mod, dst, b, a, scratch);
+            return;
         }
-        // Split at half of the larger operand; handle unbalanced sizes by splitting cleanly.
-        if (a.len < b.len) return mulSlice(alloc, mod, dst, b, a);
         const half = (a.len + 1) / 2;
         if (b.len <= half) {
-            // a = a0 + x^half * a1, b fits below half.
             @memset(dst, 0);
             const lo_len = half + b.len - 1;
-            const lo = try alloc.alloc(u64, lo_len);
-            defer alloc.free(lo);
-            try mulSlice(alloc, mod, lo, a[0..half], b);
-
             const hi_a = a[half..];
             const hi_len = hi_a.len + b.len - 1;
-            const hi = try alloc.alloc(u64, hi_len);
-            defer alloc.free(hi);
-            try mulSlice(alloc, mod, hi, hi_a, b);
-
-            @memcpy(dst[0..lo_len], lo);
-            for (hi, 0..) |v, i| {
-                dst[half + i] = mod.add(dst[half + i], v);
-            }
+            const hi = scratch[0..hi_len];
+            const sub_scratch = scratch[hi_len..];
+            mulKaratsubaScratch(mod, dst[0..lo_len], a[0..half], b, sub_scratch);
+            mulKaratsubaScratch(mod, hi, hi_a, b, sub_scratch);
+            for (hi, 0..) |v, i| dst[half + i] = mod.add(dst[half + i], v);
             return;
         }
 
@@ -405,44 +424,75 @@ pub const Modular = struct {
 
         const z0_len = a0.len + b0.len - 1;
         const z2_len = a1.len + b1.len - 1;
-        const sa_len = @max(a0.len, a1.len);
-        const sb_len = @max(b0.len, b1.len);
+        const sa_len = half;
+        const sb_len = half;
         const z1_len = sa_len + sb_len - 1;
 
-        const z0 = try alloc.alloc(u64, z0_len);
-        defer alloc.free(z0);
-        const z2 = try alloc.alloc(u64, z2_len);
-        defer alloc.free(z2);
-        const sa = try alloc.alloc(u64, sa_len);
-        defer alloc.free(sa);
-        const sb = try alloc.alloc(u64, sb_len);
-        defer alloc.free(sb);
-        const z1 = try alloc.alloc(u64, z1_len);
-        defer alloc.free(z1);
+        const sa = scratch[0..sa_len];
+        const sb = scratch[sa_len .. sa_len + sb_len];
+        const z1 = scratch[sa_len + sb_len .. sa_len + sb_len + z1_len];
+        const sub_scratch = scratch[sa_len + sb_len + z1_len ..];
 
-        try mulSlice(alloc, mod, z0, a0, b0);
-        try mulSlice(alloc, mod, z2, a1, b1);
+        // Compute z0 directly into dst[0..z0_len] and z2 directly into dst[2*half..2*half+z2_len]
+        @memset(dst, 0);
+        mulKaratsubaScratch(mod, dst[0..z0_len], a0, b0, sub_scratch);
+        mulKaratsubaScratch(mod, dst[2 * half .. 2 * half + z2_len], a1, b1, sub_scratch);
 
-        for (0..sa_len) |i| {
-            const x = if (i < a0.len) a0[i] else 0;
-            const y = if (i < a1.len) a1[i] else 0;
-            sa[i] = mod.add(x, y);
-        }
-        for (0..sb_len) |i| {
-            const x = if (i < b0.len) b0[i] else 0;
-            const y = if (i < b1.len) b1[i] else 0;
-            sb[i] = mod.add(x, y);
-        }
-        try mulSlice(alloc, mod, z1, sa, sb);
+        for (0..a1.len) |i| sa[i] = mod.add(a0[i], a1[i]);
+        for (a1.len..half) |i| sa[i] = a0[i];
+        for (0..b1.len) |i| sb[i] = mod.add(b0[i], b1[i]);
+        for (b1.len..half) |i| sb[i] = b0[i];
+
+        mulKaratsubaScratch(mod, z1, sa, sb, sub_scratch);
 
         // z1 = z1 - z0 - z2
-        for (z0, 0..) |v, i| z1[i] = mod.sub(z1[i], v);
-        for (z2, 0..) |v, i| z1[i] = mod.sub(z1[i], v);
+        for (0..z0_len) |i| z1[i] = mod.sub(z1[i], dst[i]);
+        for (0..z2_len) |i| z1[i] = mod.sub(z1[i], dst[2 * half + i]);
 
-        @memset(dst, 0);
-        for (z0, 0..) |v, i| dst[i] = mod.add(dst[i], v);
-        for (z1, 0..) |v, i| dst[half + i] = mod.add(dst[half + i], v);
-        for (z2, 0..) |v, i| dst[2 * half + i] = mod.add(dst[2 * half + i], v);
+        // dst += x^half * z1
+        for (0..z1_len) |i| dst[half + i] = mod.add(dst[half + i], z1[i]);
+    }
+
+    pub fn mulSlice(alloc: Allocator, mod: Modulus, dst: []u64, a: []const u64, b: []const u64) Allocator.Error!void {
+        if (a.len == 0 or b.len == 0) {
+            @memset(dst, 0);
+            return;
+        }
+        const min_len = @min(a.len, b.len);
+        if (min_len < karatsuba_threshold) {
+            mulSchoolbook(mod, dst, a, b);
+            return;
+        }
+        const ntt_thresh = if (mod.m <= (@as(u64, 1) << 30)) ntt_threshold_1p else ntt_threshold_3p;
+        if (min_len >= ntt_thresh and a.len + b.len - 1 <= (@as(usize, 1) << 23)) {
+            return ntt.mulModNtt(alloc, mod, dst, a, b);
+        }
+        const sc_len = karatsubaScratchSize(a.len, b.len);
+        const scratch = try alloc.alloc(u64, sc_len);
+        defer alloc.free(scratch);
+        mulKaratsubaScratch(mod, dst, a, b, scratch);
+    }
+
+    fn mulLowSlice(alloc: Allocator, mod: Modulus, dst: []u64, a: []const u64, b: []const u64) Allocator.Error!void {
+        const n = dst.len;
+        if (n == 0 or a.len == 0 or b.len == 0) {
+            @memset(dst, 0);
+            return;
+        }
+        const aa = a[0..@min(a.len, n)];
+        const bb = b[0..@min(b.len, n)];
+        if (n < 48 or @min(aa.len, bb.len) < karatsuba_threshold) {
+            mulLowSchoolbook(mod, dst, aa, bb);
+            return;
+        }
+        const full_len = aa.len + bb.len - 1;
+        if (full_len == n) {
+            return mulSlice(alloc, mod, dst, aa, bb);
+        }
+        const full = try alloc.alloc(u64, full_len);
+        defer alloc.free(full);
+        try mulSlice(alloc, mod, full, aa, bb);
+        @memcpy(dst, full[0..n]);
     }
 
     pub fn mul(self: *const Modular, alloc: Allocator, other: *const Modular) (Allocator.Error || error{ModulusMismatch})!Modular {
@@ -456,8 +506,182 @@ pub const Modular = struct {
     }
 
     // -------------------------------------------------------------------------
-    // Division, evaluation, composition, derivative, powers
+    // Division (Shoup Basecase + Newton Inversion O(M(n)) + Precomputed Inverse)
     // -------------------------------------------------------------------------
+
+    /// Power-series inverse `dst[0..n] = f^{-1} mod x^n` given `f[0]` invertible (`lc_inv = f[0]^{-1}`).
+    fn invSeriesSlice(alloc: Allocator, mod: Modulus, dst: []u64, f: []const u64, lc_inv: u64) Allocator.Error!void {
+        const n = dst.len;
+        if (n == 0) return;
+        dst[0] = lc_inv;
+        if (n == 1) return;
+
+        // Allocate reusable workspace (size nextPow2(n) for cyclic middle product).
+        var max_m: usize = 2;
+        while (max_m < n) max_m <<= 1;
+        const tmp1 = try alloc.alloc(u64, max_m);
+        defer alloc.free(tmp1);
+        const tmp2 = try alloc.alloc(u64, n);
+        defer alloc.free(tmp2);
+
+        var k: usize = 1;
+        while (k < n) {
+            const next_k = @min(2 * k, n);
+            const flen = @min(f.len, next_k);
+            // Compute tmp1[k..next_k] = (f[0..flen] * dst[0..k])[k..next_k].
+            // Using cyclic convolution of length M = nextPow2(next_k) >= next_k:
+            // wrapped indices >= M satisfy j - M <= flen + k - 2 - M < k, never touching [k..next_k)!
+            var m_cyc: usize = 2;
+            while (m_cyc < next_k) m_cyc <<= 1;
+            if (k >= 64 and m_cyc <= (@as(usize, 1) << 23)) {
+                try ntt.mulModCyclic(alloc, mod, tmp1[0..m_cyc], f[0..flen], dst[0..k]);
+            } else {
+                try mulLowSlice(alloc, mod, tmp1[0..next_k], f[0..flen], dst[0..k]);
+            }
+            const hi_len = next_k - k;
+            // tmp2[0..hi_len] = (tmp1[k..next_k] * dst[0..min(k, hi_len)]) mod x^{hi_len}
+            try mulLowSlice(alloc, mod, tmp2[0..hi_len], tmp1[k..next_k], dst[0..@min(k, hi_len)]);
+            for (0..hi_len) |i| {
+                dst[k + i] = mod.neg(tmp2[i]);
+            }
+            k = next_k;
+        }
+    }
+
+    /// Basecase in-place remainder `r[0..r_len] mod b[0..b_len]` using Shoup precomputation.
+    /// Optionally records quotient into `q_opt` (length `>= r_len - (b_len - 1)`).
+    /// Returns normalized remainder length.
+    fn divRemBasecaseInPlace(
+        mod: Modulus,
+        r: []u64,
+        r_len_in: usize,
+        b: []const u64,
+        lc_inv: u64,
+        q_opt: ?[]u64,
+    ) usize {
+        const d_deg = b.len - 1;
+        if (r_len_in < b.len) return r_len_in;
+        const q_len = r_len_in - d_deg;
+        const is_monic = (lc_inv == 1);
+        const lc_inv_p = if (is_monic) undefined else mod.initPrecon(lc_inv);
+
+        var i: usize = q_len;
+        while (i > 0) {
+            i -= 1;
+            const lead = r[i + d_deg];
+            if (lead == 0) {
+                if (q_opt) |qb| qb[i] = 0;
+                continue;
+            }
+            const qi = if (is_monic) lead else mod.mulPrecon(lead, lc_inv_p);
+            if (q_opt) |qb| qb[i] = qi;
+            r[i + d_deg] = 0;
+            const qi_p = mod.initPrecon(qi);
+            const r_slice = r[i .. i + d_deg];
+            for (0..d_deg) |j| {
+                const sub_term = mod.mulPrecon(b[j], qi_p);
+                r_slice[j] = mod.sub(r_slice[j], sub_term);
+            }
+        }
+        var r_len: usize = d_deg;
+        while (r_len > 0 and r[r_len - 1] == 0) r_len -= 1;
+        return r_len;
+    }
+
+    /// Precomputed divisor context for repeated fast reductions modulo a monic polynomial `f` of degree `d >= 1`.
+    const MonicPreinv = struct {
+        mod: Modulus,
+        f: []const u64, // monic, len = d + 1
+        inv_rev_f: []u64, // len = d when d >= newton_div_threshold, else empty
+
+        fn init(alloc: Allocator, f: *const Modular) Allocator.Error!MonicPreinv {
+            std.debug.assert(f.coeffs.len >= 2 and f.leadingCoeff() == 1);
+            const d = f.coeffs.len - 1;
+            if (d < newton_div_threshold) {
+                return .{ .mod = f.mod, .f = f.coeffs, .inv_rev_f = &.{} };
+            }
+            const rev_f = try alloc.alloc(u64, d);
+            defer alloc.free(rev_f);
+            for (0..d) |i| rev_f[i] = f.coeffs[d - i];
+            const inv_rev = try alloc.alloc(u64, d);
+            errdefer alloc.free(inv_rev);
+            try invSeriesSlice(alloc, f.mod, inv_rev, rev_f, 1);
+            return .{ .mod = f.mod, .f = f.coeffs, .inv_rev_f = inv_rev };
+        }
+
+        fn deinit(self: *MonicPreinv, alloc: Allocator) void {
+            if (self.inv_rev_f.len > 0) alloc.free(self.inv_rev_f);
+            self.inv_rev_f = &.{};
+        }
+
+        /// Reduce `a[0..a_len]` (with `a_len <= 2*d`) modulo monic `f` into `dst[0..d]`, returning normalized length.
+        fn remSlice(self: *const MonicPreinv, alloc: Allocator, dst: []u64, a: []const u64) Allocator.Error!usize {
+            const d = self.f.len - 1;
+            var alen = a.len;
+            while (alen > 0 and a[alen - 1] == 0) alen -= 1;
+            if (alen <= d) {
+                if (alen > 0) @memcpy(dst[0..alen], a[0..alen]);
+                return alen;
+            }
+            if (self.inv_rev_f.len == 0 or alen - d < newton_div_threshold) {
+                const r_tmp = try alloc.dupe(u64, a[0..alen]);
+                defer alloc.free(r_tmp);
+                const rlen = divRemBasecaseInPlace(self.mod, r_tmp, alen, self.f, 1, null);
+                if (rlen > 0) @memcpy(dst[0..rlen], r_tmp[0..rlen]);
+                return rlen;
+            }
+            // Newton remainder for alen <= 2*d:
+            const q_len = alen - d;
+            std.debug.assert(q_len <= self.inv_rev_f.len);
+            const work = try alloc.alloc(u64, 2 * q_len + d);
+            defer alloc.free(work);
+            const rev_a = work[0..q_len];
+            const q = work[q_len .. 2 * q_len];
+            const qb_lo = work[2 * q_len .. 2 * q_len + d];
+
+            for (0..q_len) |i| rev_a[i] = a[alen - 1 - i];
+            try mulLowSlice(alloc, self.mod, q, rev_a, self.inv_rev_f[0..q_len]);
+            // Reverse q in place
+            for (0..q_len / 2) |i| std.mem.swap(u64, &q[i], &q[q_len - 1 - i]);
+            try mulLowSlice(alloc, self.mod, qb_lo, q, self.f[0..d]);
+            for (0..d) |i| dst[i] = self.mod.sub(a[i], qb_lo[i]);
+            var rlen = d;
+            while (rlen > 0 and dst[rlen - 1] == 0) rlen -= 1;
+            return rlen;
+        }
+
+        /// Multiply `a` and `b` modulo `f` (where `a.len, b.len <= d`), returning normalized length in `dst[0..d]`.
+        fn mulModSlice(self: *const MonicPreinv, alloc: Allocator, dst: []u64, a: []const u64, b: []const u64, prod_buf: []u64) Allocator.Error!usize {
+            if (a.len == 0 or b.len == 0) return 0;
+            const plen = a.len + b.len - 1;
+            try mulSlice(alloc, self.mod, prod_buf[0..plen], a, b);
+            return self.remSlice(alloc, dst, prod_buf[0..plen]);
+        }
+
+        /// Shift `a` by `x` and reduce modulo monic `f` in-place in `buf[0..d]` (`O(d)`!).
+        fn shiftXModInPlace(self: *const MonicPreinv, buf: []u64, len: usize) usize {
+            if (len == 0) return 0;
+            const d = self.f.len - 1;
+            if (len < d) {
+                var i: usize = len;
+                while (i > 0) : (i -= 1) buf[i] = buf[i - 1];
+                buf[0] = 0;
+                return len + 1;
+            }
+            // len == d: top coeff becomes buf[d - 1], reduce by lead * f[0..d]
+            const lead = buf[d - 1];
+            const lp = self.mod.initPrecon(lead);
+            var i: usize = d - 1;
+            while (i > 0) : (i -= 1) {
+                const sub_term = self.mod.mulPrecon(self.f[i], lp);
+                buf[i] = self.mod.sub(buf[i - 1], sub_term);
+            }
+            buf[0] = self.mod.neg(self.mod.mulPrecon(self.f[0], lp));
+            var nlen = d;
+            while (nlen > 0 and buf[nlen - 1] == 0) nlen -= 1;
+            return nlen;
+        }
+    };
 
     pub fn makeMonic(self: *const Modular, alloc: Allocator) (Allocator.Error || error{NotInvertible})!Modular {
         if (self.coeffs.len == 0) return initZero(self.mod);
@@ -477,24 +701,73 @@ pub const Modular = struct {
         const d_deg = divisor.coeffs.len - 1;
         const q_len = self.coeffs.len - d_deg;
 
-        var r_buf: ?[]u64 = try alloc.dupe(u64, self.coeffs);
-        errdefer if (r_buf) |rb| alloc.free(rb);
+        if (d_deg == 0) {
+            const q = try self.scale(alloc, lc_inv);
+            return .{ .q = q, .r = initZero(self.mod) };
+        }
+
+        if (q_len < newton_div_threshold or d_deg < newton_div_threshold) {
+            var r_buf: ?[]u64 = try alloc.dupe(u64, self.coeffs);
+            errdefer if (r_buf) |rb| alloc.free(rb);
+            var q_buf: ?[]u64 = try alloc.alloc(u64, q_len);
+            errdefer if (q_buf) |qb| alloc.free(qb);
+
+            _ = divRemBasecaseInPlace(self.mod, r_buf.?, self.coeffs.len, divisor.coeffs, lc_inv, q_buf.?);
+            var q = try fromOwnedNormalized(alloc, self.mod, q_buf.?);
+            q_buf = null;
+            errdefer q.deinit(alloc);
+            const r = try fromOwnedNormalized(alloc, self.mod, r_buf.?);
+            r_buf = null;
+            return .{ .q = q, .r = r };
+        }
+        return self.divRemNewton(alloc, divisor, lc_inv);
+    }
+
+    fn divRemNewton(self: *const Modular, alloc: Allocator, divisor: *const Modular, lc_inv: u64) Allocator.Error!DivRem {
+        const d_deg = divisor.coeffs.len - 1;
+        const q_len = self.coeffs.len - d_deg;
+
+        const rev_a = try alloc.alloc(u64, q_len);
+        defer alloc.free(rev_a);
+        for (0..q_len) |i| rev_a[i] = self.coeffs[self.coeffs.len - 1 - i];
+
+        const rev_b_len = @min(divisor.coeffs.len, q_len);
+        const rev_b = try alloc.alloc(u64, rev_b_len);
+        defer alloc.free(rev_b);
+        for (0..rev_b_len) |i| rev_b[i] = divisor.coeffs[d_deg - i];
+
+        const inv_rev_b = try alloc.alloc(u64, q_len);
+        defer alloc.free(inv_rev_b);
+        try invSeriesSlice(alloc, self.mod, inv_rev_b, rev_b, lc_inv);
+
         var q_buf: ?[]u64 = try alloc.alloc(u64, q_len);
         errdefer if (q_buf) |qb| alloc.free(qb);
-        @memset(q_buf.?, 0);
+        try mulLowSlice(alloc, self.mod, q_buf.?, rev_a, inv_rev_b);
+        // Reverse rev_q in place to obtain q
+        for (0..q_len / 2) |i| std.mem.swap(u64, &q_buf.?[i], &q_buf.?[q_len - 1 - i]);
 
-        var i: usize = q_len;
-        while (i > 0) {
-            i -= 1;
-            const lead = r_buf.?[i + d_deg];
-            if (lead == 0) continue;
-            const qi = if (lc_inv == 1) lead else self.mod.mul(lead, lc_inv);
-            q_buf.?[i] = qi;
-            r_buf.?[i + d_deg] = 0;
-            for (0..d_deg) |j| {
-                const sub_term = self.mod.mul(qi, divisor.coeffs[j]);
-                r_buf.?[i + j] = self.mod.sub(r_buf.?[i + j], sub_term);
+        // r = a - q * b (deg(r) < d_deg).
+        // When d_deg >= 64, compute (a - q * b) mod (x^M - 1) with M = nextPow2(d_deg)
+        // in HALF the NTT size!
+        var r_buf: ?[]u64 = try alloc.alloc(u64, d_deg);
+        errdefer if (r_buf) |rb| alloc.free(rb);
+
+        var m_cyc: usize = 2;
+        while (m_cyc < d_deg) m_cyc <<= 1;
+        if (d_deg >= 64 and m_cyc <= (@as(usize, 1) << 23)) {
+            const cyc = try alloc.alloc(u64, m_cyc);
+            defer alloc.free(cyc);
+            try ntt.mulModCyclic(alloc, self.mod, cyc, q_buf.?, divisor.coeffs);
+            @memcpy(r_buf.?, self.coeffs[0..d_deg]);
+            var pos: usize = m_cyc;
+            while (pos < self.coeffs.len) : (pos += m_cyc) {
+                const lim = @min(d_deg, self.coeffs.len - pos);
+                for (0..lim) |i| r_buf.?[i] = self.mod.add(r_buf.?[i], self.coeffs[pos + i]);
             }
+            for (0..d_deg) |i| r_buf.?[i] = self.mod.sub(r_buf.?[i], cyc[i]);
+        } else {
+            try mulLowSlice(alloc, self.mod, r_buf.?, q_buf.?, divisor.coeffs[0..d_deg]);
+            for (0..d_deg) |i| r_buf.?[i] = self.mod.sub(self.coeffs[i], r_buf.?[i]);
         }
 
         var q = try fromOwnedNormalized(alloc, self.mod, q_buf.?);
@@ -516,6 +789,22 @@ pub const Modular = struct {
     }
 
     pub fn rem(self: *const Modular, alloc: Allocator, divisor: *const Modular) Error!Modular {
+        try self.checkMod(divisor.*);
+        if (divisor.isZero()) return error.DivisionByZero;
+        if (self.coeffs.len < divisor.coeffs.len) return self.clone(alloc);
+        const d_deg = divisor.coeffs.len - 1;
+        if (d_deg == 0) {
+            _ = try self.mod.inv(divisor.leadingCoeff());
+            return initZero(self.mod);
+        }
+        const q_len = self.coeffs.len - d_deg;
+        if (q_len < newton_div_threshold or d_deg < newton_div_threshold) {
+            const lc_inv = try self.mod.inv(divisor.leadingCoeff());
+            const r_buf = try alloc.dupe(u64, self.coeffs);
+            errdefer alloc.free(r_buf);
+            _ = divRemBasecaseInPlace(self.mod, r_buf, self.coeffs.len, divisor.coeffs, lc_inv, null);
+            return fromOwnedNormalized(alloc, self.mod, r_buf);
+        }
         var qr = try self.divRem(alloc, divisor);
         qr.q.deinit(alloc);
         return qr.r;
@@ -536,11 +825,12 @@ pub const Modular = struct {
     pub fn eval(self: *const Modular, x_raw: u64) u64 {
         if (self.coeffs.len == 0) return 0;
         const x = self.mod.reduceU64(x_raw);
+        const xp = self.mod.initPrecon(x);
         var acc: u64 = self.coeffs[self.coeffs.len - 1];
         var i: usize = self.coeffs.len - 1;
         while (i > 0) {
             i -= 1;
-            acc = self.mod.addMul(self.coeffs[i], acc, x);
+            acc = self.mod.add(self.coeffs[i], self.mod.mulPrecon(acc, xp));
         }
         return acc;
     }
@@ -597,73 +887,270 @@ pub const Modular = struct {
         return result;
     }
 
+    /// Fast `x^exp mod f` where `f` is monic of degree `d >= 1` using left-to-right binary
+    /// exponentiation (squaring + `O(d)` shift-by-`x`).
+    fn xPowModPreinv(alloc: Allocator, exp: u64, preinv: *const MonicPreinv) Allocator.Error!Modular {
+        const d = preinv.f.len - 1;
+        if (exp == 0) return fromU64(alloc, preinv.mod, 1);
+        if (exp < d) return fromMonomial(alloc, preinv.mod, 1, @intCast(exp));
+
+        const work = try alloc.alloc(u64, 4 * d);
+        defer alloc.free(work);
+        var cur = work[0..d];
+        var next = work[d .. 2 * d];
+        const prod_buf = work[2 * d .. 4 * d];
+
+        // Start from highest bit of exp; skip directly to x^k where k fits < d!
+        const bits: u6 = @intCast(63 - @clz(exp));
+        cur[0] = 1;
+        var cur_len: usize = 1;
+        var b_idx: usize = @as(usize, bits) + 1;
+        while (b_idx > 0) {
+            b_idx -= 1;
+            if (cur_len > 1 or cur[0] != 1) {
+                cur_len = try preinv.mulModSlice(alloc, next, cur[0..cur_len], cur[0..cur_len], prod_buf);
+                std.mem.swap([]u64, &cur, &next);
+            }
+            if (((exp >> @intCast(b_idx)) & 1) != 0) {
+                cur_len = preinv.shiftXModInPlace(cur, cur_len);
+            }
+        }
+        return fromSliceCanonical(alloc, preinv.mod, cur[0..cur_len]);
+    }
+
+    /// Fast `base^exp mod f` where `f` is monic of degree `d >= 1` using `MonicPreinv`.
+    fn powModPreinv(alloc: Allocator, base_in: *const Modular, exp: u64, preinv: *const MonicPreinv) Allocator.Error!Modular {
+        const d = preinv.f.len - 1;
+        if (exp == 0) return fromU64(alloc, preinv.mod, 1);
+        if (base_in.isZero()) return initZero(preinv.mod);
+
+        const work = try alloc.alloc(u64, 5 * d);
+        defer alloc.free(work);
+        var res = work[0..d];
+        var base = work[d .. 2 * d];
+        var tmp = work[2 * d .. 3 * d];
+        const prod_buf = work[3 * d .. 5 * d];
+
+        var b_len = try preinv.remSlice(alloc, base, base_in.coeffs);
+        if (b_len == 0) return initZero(preinv.mod);
+
+        var has_res = false;
+        var r_len: usize = 0;
+        var e = exp;
+        while (e > 0) : (e >>= 1) {
+            if ((e & 1) != 0) {
+                if (!has_res) {
+                    @memcpy(res[0..b_len], base[0..b_len]);
+                    r_len = b_len;
+                    has_res = true;
+                } else {
+                    r_len = try preinv.mulModSlice(alloc, tmp, res[0..r_len], base[0..b_len], prod_buf);
+                    std.mem.swap([]u64, &res, &tmp);
+                }
+            }
+            if (e > 1) {
+                b_len = try preinv.mulModSlice(alloc, tmp, base[0..b_len], base[0..b_len], prod_buf);
+                std.mem.swap([]u64, &base, &tmp);
+            }
+        }
+        return fromSliceCanonical(alloc, preinv.mod, res[0..r_len]);
+    }
+
     /// Compute `self^exp mod modulus_poly`.
     pub fn powMod(self: *const Modular, alloc: Allocator, exp: u64, modulus_poly: *const Modular) Error!Modular {
         try self.checkMod(modulus_poly.*);
         if (modulus_poly.isZero()) return error.DivisionByZero;
-        if (modulus_poly.coeffs.len == 1) return initZero(self.mod);
+        if (modulus_poly.coeffs.len == 1) {
+            _ = try self.mod.inv(modulus_poly.leadingCoeff());
+            return initZero(self.mod);
+        }
         if (exp == 0) return fromU64(alloc, self.mod, 1);
 
-        var result = try fromU64(alloc, self.mod, 1);
-        errdefer result.deinit(alloc);
-        var base = try self.rem(alloc, modulus_poly);
-        defer base.deinit(alloc);
-
-        var e = exp;
-        while (e > 0) : (e >>= 1) {
-            if ((e & 1) != 0) {
-                var prod = try result.mul(alloc, &base);
-                defer prod.deinit(alloc);
-                const next = try prod.rem(alloc, modulus_poly);
-                result.deinit(alloc);
-                result = next;
-            }
-            if (e > 1) {
-                var sq = try base.mul(alloc, &base);
-                defer sq.deinit(alloc);
-                const next_b = try sq.rem(alloc, modulus_poly);
-                base.deinit(alloc);
-                base = next_b;
-            }
-        }
-        return result;
+        var f_monic = try modulus_poly.makeMonic(alloc);
+        defer f_monic.deinit(alloc);
+        var preinv = try MonicPreinv.init(alloc, &f_monic);
+        defer preinv.deinit(alloc);
+        return powModPreinv(alloc, self, exp, &preinv);
     }
 
     /// Compute `self^exp mod modulus_poly` for an arbitrary non-negative `Integer` exponent.
     pub fn powModInteger(self: *const Modular, alloc: Allocator, exp: *const Integer, modulus_poly: *const Modular) Error!Modular {
         try self.checkMod(modulus_poly.*);
         if (modulus_poly.isZero()) return error.DivisionByZero;
-        if (modulus_poly.coeffs.len == 1) return initZero(self.mod);
+        if (modulus_poly.coeffs.len == 1) {
+            _ = try self.mod.inv(modulus_poly.leadingCoeff());
+            return initZero(self.mod);
+        }
         if (exp.isZero()) return fromU64(alloc, self.mod, 1);
+
+        var f_monic = try modulus_poly.makeMonic(alloc);
+        defer f_monic.deinit(alloc);
+        var preinv = try MonicPreinv.init(alloc, &f_monic);
+        defer preinv.deinit(alloc);
+
+        const d = f_monic.coeffs.len - 1;
+        const work = try alloc.alloc(u64, 5 * d);
+        defer alloc.free(work);
+        var res = work[0..d];
+        var base = work[d .. 2 * d];
+        var tmp = work[2 * d .. 3 * d];
+        const prod_buf = work[3 * d .. 5 * d];
+
+        const b_len = try preinv.remSlice(alloc, base, self.coeffs);
+        if (b_len == 0) return initZero(self.mod);
 
         var scratch: [1]u64 = undefined;
         const big = exp.asBig(&scratch);
         const bit_len = big.bitLength();
 
-        var result = try fromU64(alloc, self.mod, 1);
-        errdefer result.deinit(alloc);
-        var base = try self.rem(alloc, modulus_poly);
-        defer base.deinit(alloc);
-
+        res[0] = 1;
+        var r_len: usize = 1;
         var bit: usize = bit_len;
         while (bit > 0) {
             bit -= 1;
-            var sq = try result.mul(alloc, &result);
-            defer sq.deinit(alloc);
-            const r_sq = try sq.rem(alloc, modulus_poly);
-            result.deinit(alloc);
-            result = r_sq;
-
+            if (r_len > 1 or res[0] != 1) {
+                r_len = try preinv.mulModSlice(alloc, tmp, res[0..r_len], res[0..r_len], prod_buf);
+                std.mem.swap([]u64, &res, &tmp);
+            }
             if (big.testBit(bit)) {
-                var prod = try result.mul(alloc, &base);
-                defer prod.deinit(alloc);
-                const r_prod = try prod.rem(alloc, modulus_poly);
-                result.deinit(alloc);
-                result = r_prod;
+                r_len = try preinv.mulModSlice(alloc, tmp, res[0..r_len], base[0..b_len], prod_buf);
+                std.mem.swap([]u64, &res, &tmp);
             }
         }
-        return result;
+        return fromSliceCanonical(alloc, self.mod, res[0..r_len]);
     }
+
+    // -------------------------------------------------------------------------
+    // Brent–Kung Baby-Step Giant-Step Modular Composition `h(g) mod f`
+    // -------------------------------------------------------------------------
+
+    const BabyStepTable = struct {
+        d: usize,
+        m: usize,
+        /// `m + 1` rows of length `d`: row `j` is `g^j mod f` (zero-padded to `d`).
+        rows: []u64,
+        lens: []usize,
+
+        fn init(alloc: Allocator, g: *const Modular, preinv: *const MonicPreinv) Allocator.Error!BabyStepTable {
+            const d = preinv.f.len - 1;
+            const m: usize = @max(1, std.math.sqrt(d) + 1);
+            const rows = try alloc.alloc(u64, (m + 1) * d);
+            errdefer alloc.free(rows);
+            @memset(rows, 0);
+            const lens = try alloc.alloc(usize, m + 1);
+            errdefer alloc.free(lens);
+
+            // row 0 = 1
+            rows[0] = 1;
+            lens[0] = 1;
+
+            // row 1 = g mod f
+            lens[1] = try preinv.remSlice(alloc, rows[d .. 2 * d], g.coeffs);
+
+            const prod_buf = try alloc.alloc(u64, 2 * d);
+            defer alloc.free(prod_buf);
+            const g1 = rows[d .. d + lens[1]];
+            for (2..m + 1) |j| {
+                const prev = rows[(j - 1) * d .. (j - 1) * d + lens[j - 1]];
+                lens[j] = try preinv.mulModSlice(alloc, rows[j * d .. (j + 1) * d], prev, g1, prod_buf);
+            }
+            return .{ .d = d, .m = m, .rows = rows, .lens = lens };
+        }
+
+        fn deinit(self: *BabyStepTable, alloc: Allocator) void {
+            alloc.free(self.rows);
+            alloc.free(self.lens);
+        }
+
+        /// Compute `h(g) mod f` where `h.len <= d` using precomputed baby steps.
+        fn compose(self: *const BabyStepTable, alloc: Allocator, h: []const u64, preinv: *const MonicPreinv) Allocator.Error!Modular {
+            const d = self.d;
+            const m = self.m;
+            const mod = preinv.mod;
+            var hlen = h.len;
+            while (hlen > 0 and h[hlen - 1] == 0) hlen -= 1;
+            if (hlen == 0) return initZero(mod);
+            if (hlen == 1) return fromU64(alloc, mod, h[0]);
+
+            const num_blocks = (hlen + m - 1) / m;
+            const work = try alloc.alloc(u64, 5 * d);
+            defer alloc.free(work);
+            var acc = work[0..d];
+            var block = work[d .. 2 * d];
+            var tmp = work[2 * d .. 3 * d];
+            const prod_buf = work[3 * d .. 5 * d];
+
+            const gm = self.rows[m * d .. m * d + self.lens[m]];
+            const fits_u128 = (mod.m <= (@as(u64, 1) << 60) and m <= 255) or
+                (mod.m <= (@as(u64, 1) << 32) and m <= 65535);
+
+            var acc_len: usize = 0;
+            var k: usize = num_blocks;
+            while (k > 0) {
+                k -= 1;
+                const start = k * m;
+                const end = @min(start + m, hlen);
+                const cnt = end - start;
+
+                // block = sum_{j=0}^{cnt-1} h[start + j] * rows[j]
+                if (fits_u128) {
+                    for (0..d) |col| {
+                        var sum: u128 = 0;
+                        for (0..cnt) |j| {
+                            const hj = h[start + j];
+                            if (hj != 0) {
+                                sum += @as(u128, hj) * @as(u128, self.rows[j * d + col]);
+                            }
+                        }
+                        block[col] = mod.reduceU128(sum);
+                    }
+                } else {
+                    for (0..d) |col| {
+                        var sum_lo: u128 = 0;
+                        var sum_hi: u64 = 0;
+                        for (0..cnt) |j| {
+                            const hj = h[start + j];
+                            if (hj != 0) {
+                                const prod: u128 = @as(u128, hj) * @as(u128, self.rows[j * d + col]);
+                                const ov = @addWithOverflow(sum_lo, prod);
+                                sum_lo = ov[0];
+                                sum_hi += ov[1];
+                            }
+                        }
+                        block[col] = reduceU192(mod, sum_hi, sum_lo);
+                    }
+                }
+                var blk_len = d;
+                while (blk_len > 0 and block[blk_len - 1] == 0) blk_len -= 1;
+
+                if (k == num_blocks - 1) {
+                    if (blk_len > 0) @memcpy(acc[0..blk_len], block[0..blk_len]);
+                    acc_len = blk_len;
+                } else {
+                    if (acc_len > 0) {
+                        acc_len = try preinv.mulModSlice(alloc, tmp, acc[0..acc_len], gm, prod_buf);
+                        std.mem.swap([]u64, &acc, &tmp);
+                    }
+                    const max_l = @max(acc_len, blk_len);
+                    for (acc_len..max_l) |i| acc[i] = 0;
+                    for (0..blk_len) |i| acc[i] = mod.add(acc[i], block[i]);
+                    acc_len = max_l;
+                    while (acc_len > 0 and acc[acc_len - 1] == 0) acc_len -= 1;
+                }
+            }
+            return fromSliceCanonical(alloc, mod, acc[0..acc_len]);
+        }
+    };
+
+    fn composeModPreinv(alloc: Allocator, h: *const Modular, g: *const Modular, preinv: *const MonicPreinv) Allocator.Error!Modular {
+        var tbl = try BabyStepTable.init(alloc, g, preinv);
+        defer tbl.deinit(alloc);
+        return tbl.compose(alloc, h.coeffs, preinv);
+    }
+
+    // -------------------------------------------------------------------------
+    // Resultant, GCD & Extended GCD (Zero-Allocation In-Place Euclidean + Shoup)
+    // -------------------------------------------------------------------------
 
     /// Exact resultant `Res(self, other) mod p` over a field `GF(p)[x]`.
     pub fn resultant(self: *const Modular, alloc: Allocator, other: *const Modular) Error!u64 {
@@ -675,125 +1162,232 @@ pub const Modular = struct {
         if (da0 == 0) return self.mod.pow(self.coeffs[0], @intCast(db0));
         if (db0 == 0) return self.mod.pow(other.coeffs[0], @intCast(da0));
 
-        var a = try self.clone(alloc);
-        defer a.deinit(alloc);
-        var b = try other.clone(alloc);
-        defer b.deinit(alloc);
+        const max_len = @max(self.coeffs.len, other.coeffs.len);
+        const buf = try alloc.alloc(u64, 2 * max_len);
+        defer alloc.free(buf);
+        var a = buf[0..max_len];
+        var b = buf[max_len .. 2 * max_len];
+        @memcpy(a[0..self.coeffs.len], self.coeffs);
+        @memcpy(b[0..other.coeffs.len], other.coeffs);
+        var alen = self.coeffs.len;
+        var blen = other.coeffs.len;
 
         var res: u64 = 1;
-        while (b.coeffs.len > 1) {
-            const da = a.coeffs.len - 1;
-            const db = b.coeffs.len - 1;
-            var qr = try a.divRem(alloc, &b);
-            qr.q.deinit(alloc);
-            var r = qr.r;
-            errdefer r.deinit(alloc);
+        while (blen > 1) {
+            const da = alen - 1;
+            const db = blen - 1;
+            const lc_b = b[db];
+            const lc_inv = try self.mod.inv(lc_b);
+            const rlen = divRemBasecaseInPlace(self.mod, a, alen, b[0..blen], lc_inv, null);
+            if (rlen == 0) return 0;
 
-            if (r.isZero()) {
-                r.deinit(alloc);
-                return 0;
-            }
-            const dr = r.coeffs.len - 1;
+            const dr = rlen - 1;
             if ((da & 1) == 1 and (db & 1) == 1) {
                 res = self.mod.neg(res);
             }
-            res = self.mod.mul(res, self.mod.pow(b.coeffs[db], @intCast(da - dr)));
+            const diff = da - dr;
+            if (diff == 1) {
+                res = self.mod.mul(res, lc_b);
+            } else {
+                res = self.mod.mul(res, self.mod.pow(lc_b, @intCast(diff)));
+            }
 
-            a.deinit(alloc);
-            a = b;
-            b = r;
+            std.mem.swap([]u64, &a, &b);
+            alen = blen;
+            blen = rlen;
         }
-        return self.mod.mul(res, self.mod.pow(b.coeffs[0], @intCast(a.coeffs.len - 1)));
+        return self.mod.mul(res, self.mod.pow(b[0], @intCast(alen - 1)));
     }
-
-    // -------------------------------------------------------------------------
-    // GCD & Extended GCD
-    // -------------------------------------------------------------------------
 
     /// Canonical monic greatest common divisor (`gcd(0, 0) = 0`).
     pub fn gcd(self: *const Modular, alloc: Allocator, other: *const Modular) Error!Modular {
         try self.checkMod(other.*);
-        var a = try self.clone(alloc);
-        defer a.deinit(alloc);
-        var b = try other.clone(alloc);
-        defer b.deinit(alloc);
+        if (self.isZero()) return other.makeMonic(alloc);
+        if (other.isZero()) return self.makeMonic(alloc);
 
-        while (!b.isZero()) {
-            const r = try a.rem(alloc, &b);
-            a.deinit(alloc);
-            a = b;
-            b = r;
+        const big_p = if (self.coeffs.len >= other.coeffs.len) self else other;
+        const small_p = if (self.coeffs.len >= other.coeffs.len) other else self;
+        const max_len = big_p.coeffs.len;
+        const buf = try alloc.alloc(u64, 2 * max_len);
+        defer alloc.free(buf);
+        var a = buf[0..max_len];
+        var b = buf[max_len .. 2 * max_len];
+        var alen: usize = 0;
+        var blen: usize = 0;
+
+        // First step may have large degree gap -> use fast Newton rem if large.
+        if (big_p.coeffs.len - small_p.coeffs.len >= newton_div_threshold and small_p.coeffs.len >= newton_div_threshold) {
+            var r_init = try big_p.rem(alloc, small_p);
+            defer r_init.deinit(alloc);
+            @memcpy(a[0..small_p.coeffs.len], small_p.coeffs);
+            alen = small_p.coeffs.len;
+            if (r_init.coeffs.len > 0) @memcpy(b[0..r_init.coeffs.len], r_init.coeffs);
+            blen = r_init.coeffs.len;
+        } else {
+            @memcpy(a[0..big_p.coeffs.len], big_p.coeffs);
+            alen = big_p.coeffs.len;
+            @memcpy(b[0..small_p.coeffs.len], small_p.coeffs);
+            blen = small_p.coeffs.len;
         }
-        return a.makeMonic(alloc);
+
+        while (blen > 0) {
+            const lc_inv = try self.mod.inv(b[blen - 1]);
+            if (blen == 1) {
+                return fromU64(alloc, self.mod, 1);
+            }
+            const rlen = divRemBasecaseInPlace(self.mod, a, alen, b[0..blen], lc_inv, null);
+            std.mem.swap([]u64, &a, &b);
+            alen = blen;
+            blen = rlen;
+        }
+
+        const lc = a[alen - 1];
+        const out = try alloc.alloc(u64, alen);
+        if (lc == 1) {
+            @memcpy(out, a[0..alen]);
+        } else {
+            const lc_inv = try self.mod.inv(lc);
+            const lp = self.mod.initPrecon(lc_inv);
+            for (0..alen) |i| out[i] = self.mod.mulPrecon(a[i], lp);
+        }
+        return .{ .mod = self.mod, .coeffs = out };
     }
 
     /// Extended Euclidean algorithm: returns `{ g, s, t }` with `g` monic and `self*s + other*t == g`.
     pub fn gcdExt(self: *const Modular, alloc: Allocator, other: *const Modular) Error!GcdExt {
         try self.checkMod(other.*);
-        var old_r = try self.clone(alloc);
-        errdefer old_r.deinit(alloc);
-        var r = try other.clone(alloc);
-        defer r.deinit(alloc);
-
-        var old_s = try fromU64(alloc, self.mod, 1);
-        errdefer old_s.deinit(alloc);
-        var s = initZero(self.mod);
-        defer s.deinit(alloc);
-
-        var old_t = initZero(self.mod);
-        errdefer old_t.deinit(alloc);
-        var t = try fromU64(alloc, self.mod, 1);
-        defer t.deinit(alloc);
-
-        while (!r.isZero()) {
-            var qr = try old_r.divRem(alloc, &r);
-            defer qr.deinit(alloc);
-
-            // old_r, r = r, qr.r
-            old_r.deinit(alloc);
-            old_r = r;
-            r = qr.r;
-            qr.r = initZero(self.mod);
-
-            // old_s, s = s, old_s - q * s
-            var qs = try qr.q.mul(alloc, &s);
-            defer qs.deinit(alloc);
-            const next_s = try old_s.sub(alloc, &qs);
-            old_s.deinit(alloc);
-            old_s = s;
-            s = next_s;
-
-            // old_t, t = t, old_t - q * t
-            var qt = try qr.q.mul(alloc, &t);
-            defer qt.deinit(alloc);
-            const next_t = try old_t.sub(alloc, &qt);
-            old_t.deinit(alloc);
-            old_t = t;
-            t = next_t;
+        if (self.isZero() and other.isZero()) {
+            return .{ .g = initZero(self.mod), .s = initZero(self.mod), .t = initZero(self.mod) };
+        }
+        if (other.isZero()) {
+            const lc_inv = try self.mod.inv(self.leadingCoeff());
+            var g = try self.scale(alloc, lc_inv);
+            errdefer g.deinit(alloc);
+            const s = try fromU64(alloc, self.mod, lc_inv);
+            return .{ .g = g, .s = s, .t = initZero(self.mod) };
+        }
+        if (self.isZero()) {
+            const lc_inv = try self.mod.inv(other.leadingCoeff());
+            var g = try other.scale(alloc, lc_inv);
+            errdefer g.deinit(alloc);
+            const t = try fromU64(alloc, self.mod, lc_inv);
+            return .{ .g = g, .s = initZero(self.mod), .t = t };
         }
 
-        if (old_r.isZero()) {
-            return .{ .g = old_r, .s = old_s, .t = old_t };
+        const max_len = @max(self.coeffs.len, other.coeffs.len) + 2;
+        // Flat workspace: r0, r1, s0, s1, t0, t1, q_buf, prod_buf
+        const work = try alloc.alloc(u64, 8 * max_len);
+        defer alloc.free(work);
+        var r0 = work[0 * max_len .. 1 * max_len];
+        var r1 = work[1 * max_len .. 2 * max_len];
+        var s0 = work[2 * max_len .. 3 * max_len];
+        var s1 = work[3 * max_len .. 4 * max_len];
+        var t0 = work[4 * max_len .. 5 * max_len];
+        var t1 = work[5 * max_len .. 6 * max_len];
+        const q_buf = work[6 * max_len .. 7 * max_len];
+        const prod_buf = work[7 * max_len .. 8 * max_len];
+
+        @memcpy(r0[0..self.coeffs.len], self.coeffs);
+        var r0_len = self.coeffs.len;
+        @memcpy(r1[0..other.coeffs.len], other.coeffs);
+        var r1_len = other.coeffs.len;
+
+        s0[0] = 1;
+        var s0_len: usize = 1;
+        var s1_len: usize = 0;
+
+        var t0_len: usize = 0;
+        t1[0] = 1;
+        var t1_len: usize = 1;
+
+        while (r1_len > 0) {
+            if (r0_len < r1_len) {
+                std.mem.swap([]u64, &r0, &r1);
+                std.mem.swap(usize, &r0_len, &r1_len);
+                std.mem.swap([]u64, &s0, &s1);
+                std.mem.swap(usize, &s0_len, &s1_len);
+                std.mem.swap([]u64, &t0, &t1);
+                std.mem.swap(usize, &t0_len, &t1_len);
+                continue;
+            }
+            const lc_inv = try self.mod.inv(r1[r1_len - 1]);
+            const q_len_raw = r0_len - (r1_len - 1);
+            const r_rem_len = divRemBasecaseInPlace(self.mod, r0, r0_len, r1[0..r1_len], lc_inv, q_buf[0..q_len_raw]);
+            var q_len = q_len_raw;
+            while (q_len > 0 and q_buf[q_len - 1] == 0) q_len -= 1;
+
+            // Update r: (r0, r1) = (r1, r0_rem)
+            std.mem.swap([]u64, &r0, &r1);
+            r0_len = r1_len;
+            r1_len = r_rem_len;
+
+            // Update s: s0 = s0 - q * s1, then swap(s0, s1)
+            s0_len = try subMulSliceInPlace(alloc, self.mod, s0, s0_len, q_buf[0..q_len], s1[0..s1_len], prod_buf);
+            std.mem.swap([]u64, &s0, &s1);
+            std.mem.swap(usize, &s0_len, &s1_len);
+
+            // Update t: t0 = t0 - q * t1, then swap(t0, t1)
+            t0_len = try subMulSliceInPlace(alloc, self.mod, t0, t0_len, q_buf[0..q_len], t1[0..t1_len], prod_buf);
+            std.mem.swap([]u64, &t0, &t1);
+            std.mem.swap(usize, &t0_len, &t1_len);
         }
-        const lc = old_r.leadingCoeff();
-        if (lc == 1) {
-            return .{ .g = old_r, .s = old_s, .t = old_t };
-        }
+
+        const lc = r0[r0_len - 1];
         const lc_inv = try self.mod.inv(lc);
-        var g_monic = try old_r.scale(alloc, lc_inv);
-        errdefer g_monic.deinit(alloc);
-        var s_scaled = try old_s.scale(alloc, lc_inv);
-        errdefer s_scaled.deinit(alloc);
-        const t_scaled = try old_t.scale(alloc, lc_inv);
+        if (lc_inv != 1) {
+            const lp = self.mod.initPrecon(lc_inv);
+            for (0..r0_len) |i| r0[i] = self.mod.mulPrecon(r0[i], lp);
+            for (0..s0_len) |i| s0[i] = self.mod.mulPrecon(s0[i], lp);
+            for (0..t0_len) |i| t0[i] = self.mod.mulPrecon(t0[i], lp);
+        }
 
-        old_r.deinit(alloc);
-        old_s.deinit(alloc);
-        old_t.deinit(alloc);
-        return .{ .g = g_monic, .s = s_scaled, .t = t_scaled };
+        var g = try fromSliceCanonical(alloc, self.mod, r0[0..r0_len]);
+        errdefer g.deinit(alloc);
+        var s = try fromSliceCanonical(alloc, self.mod, s0[0..s0_len]);
+        errdefer s.deinit(alloc);
+        const t = try fromSliceCanonical(alloc, self.mod, t0[0..t0_len]);
+        return .{ .g = g, .s = s, .t = t };
+    }
+
+    /// Compute `dst[0..dst_len] -= q * u` in-place, returning normalized new length of `dst`.
+    fn subMulSliceInPlace(
+        alloc: Allocator,
+        mod: Modulus,
+        dst: []u64,
+        dst_len: usize,
+        q: []const u64,
+        u: []const u64,
+        prod_buf: []u64,
+    ) Allocator.Error!usize {
+        if (q.len == 0 or u.len == 0) return dst_len;
+        const p_len = q.len + u.len - 1;
+        if (p_len > dst_len) @memset(dst[dst_len..p_len], 0);
+        const new_cap = @max(dst_len, p_len);
+
+        if (q.len == 1) {
+            const qp = mod.initPrecon(q[0]);
+            for (0..u.len) |i| dst[i] = mod.sub(dst[i], mod.mulPrecon(u[i], qp));
+        } else if (q.len == 2) {
+            // Most common case (~99% of Euclidean steps): linear quotient q0 + q1*x!
+            const q0 = q[0];
+            const q1 = q[1];
+            const q0p = mod.initPrecon(q0);
+            const q1p = mod.initPrecon(q1);
+            if (q0 != 0) {
+                for (0..u.len) |i| dst[i] = mod.sub(dst[i], mod.mulPrecon(u[i], q0p));
+            }
+            for (0..u.len) |i| dst[i + 1] = mod.sub(dst[i + 1], mod.mulPrecon(u[i], q1p));
+        } else {
+            try mulSlice(alloc, mod, prod_buf[0..p_len], q, u);
+            for (0..p_len) |i| dst[i] = mod.sub(dst[i], prod_buf[i]);
+        }
+        var nlen = new_cap;
+        while (nlen > 0 and dst[nlen - 1] == 0) nlen -= 1;
+        return nlen;
     }
 
     // -------------------------------------------------------------------------
-    // Factorization over GF(p)[x] (Yun/Musser Square-Free + DDF + Cantor–Zassenhaus EDF)
+    // Factorization over GF(p)[x] (Yun Square-Free + Frobenius BSGS DDF + Norm EDF)
     // -------------------------------------------------------------------------
 
     /// Extract exact `p`-th root of a polynomial whose non-zero terms all have degree divisible by `p`.
@@ -804,7 +1398,6 @@ pub const Modular = struct {
         const new_len = deg / p_usize + 1;
         const buf = try alloc.alloc(u64, new_len);
         for (0..new_len) |i| {
-            // In GF(p), a^p == a so p-th root of coefficient is itself!
             buf[i] = self.coeffs[i * p_usize];
         }
         return fromOwnedNormalized(alloc, self.mod, buf);
@@ -888,6 +1481,10 @@ pub const Modular = struct {
     /// Square-free factorization over prime field `GF(p)[x]`.
     pub fn squareFree(self: *const Modular, alloc: Allocator) Error!Factorization {
         if (!primes.isPrimeU64(self.mod.m)) return error.NonPrimeModulus;
+        return self.squareFreeUnchecked(alloc);
+    }
+
+    fn squareFreeUnchecked(self: *const Modular, alloc: Allocator) Error!Factorization {
         if (self.isZero()) return .{ .leading = 0, .factors = &.{} };
         const lc = self.leadingCoeff();
         if (self.coeffs.len == 1) return .{ .leading = lc, .factors = &.{} };
@@ -902,7 +1499,6 @@ pub const Modular = struct {
         }
         try squareFreeRec(alloc, &monic, 1, &list);
 
-        // Sort by exponent ascending for canonical square-free output.
         std.mem.sort(Factor, list.items, {}, struct {
             fn lessThan(_: void, a: Factor, b: Factor) bool {
                 return a.exp < b.exp;
@@ -915,11 +1511,73 @@ pub const Modular = struct {
         };
     }
 
-    /// Equal-degree factorization (Cantor–Zassenhaus) for a monic square-free polynomial `g`
-    /// that is a product of distinct monic irreducibles of exact degree `d`.
+    /// Compute Frobenius norm `prod_{j=0}^{d-1} b^{p^j} mod g` given `xp_g = x^p mod g`
+    /// in `O(log d)` Brent–Kung modular compositions!
+    fn frobeniusNormPreinv(
+        alloc: Allocator,
+        b: *const Modular,
+        xp_g: *const Modular,
+        d: usize,
+        preinv: *const MonicPreinv,
+    ) Allocator.Error!Modular {
+        if (d == 1) return b.clone(alloc);
+
+        const deg_g = preinv.f.len - 1;
+        const prod_buf = try alloc.alloc(u64, 2 * deg_g);
+        defer alloc.free(prod_buf);
+        const rem_buf = try alloc.alloc(u64, deg_g);
+        defer alloc.free(rem_buf);
+
+        var acc = initZero(preinv.mod);
+        errdefer acc.deinit(alloc);
+        var has_acc = false;
+
+        var cur_prod = try b.clone(alloc);
+        defer cur_prod.deinit(alloc);
+        var cur_xp = try xp_g.clone(alloc);
+        defer cur_xp.deinit(alloc);
+
+        var rem_d = d;
+        while (rem_d > 0) {
+            if ((rem_d & 1) != 0) {
+                if (!has_acc) {
+                    acc = try cur_prod.clone(alloc);
+                    has_acc = true;
+                } else {
+                    var acc_shifted = try composeModPreinv(alloc, &acc, &cur_xp, preinv);
+                    defer acc_shifted.deinit(alloc);
+                    const rlen = try preinv.mulModSlice(alloc, rem_buf, acc_shifted.coeffs, cur_prod.coeffs, prod_buf);
+                    acc.deinit(alloc);
+                    acc = try fromSliceCanonical(alloc, preinv.mod, rem_buf[0..rlen]);
+                }
+            }
+            rem_d >>= 1;
+            if (rem_d > 0) {
+                var tbl = try BabyStepTable.init(alloc, &cur_xp, preinv);
+                defer tbl.deinit(alloc);
+
+                var prod_shifted = try tbl.compose(alloc, cur_prod.coeffs, preinv);
+                defer prod_shifted.deinit(alloc);
+                const rlen = try preinv.mulModSlice(alloc, rem_buf, cur_prod.coeffs, prod_shifted.coeffs, prod_buf);
+                cur_prod.deinit(alloc);
+                cur_prod = try fromSliceCanonical(alloc, preinv.mod, rem_buf[0..rlen]);
+
+                if (rem_d > 1 or has_acc) {
+                    const next_xp = try tbl.compose(alloc, cur_xp.coeffs, preinv);
+                    cur_xp.deinit(alloc);
+                    cur_xp = next_xp;
+                }
+            }
+        }
+        return acc;
+    }
+
+    /// Equal-degree factorization (Cantor–Zassenhaus with Frobenius norm) for a monic
+    /// square-free polynomial `g` that is a product of distinct monic irreducibles of exact degree `d`.
     fn edfSplit(
         alloc: Allocator,
         g: *const Modular,
+        xp_in: *const Modular,
         d: usize,
         exp: u32,
         rng: std.Random,
@@ -934,16 +1592,11 @@ pub const Modular = struct {
         }
 
         const p = g.mod.m;
-        // Precompute (p^d - 1) / 2 when p is odd.
-        var cz_exp = Integer.zero;
-        defer cz_exp.deinit(alloc);
-        if (p > 2) {
-            var p_int = try Integer.initU64(alloc, p);
-            defer p_int.deinit(alloc);
-            try cz_exp.pow(alloc, &p_int, @intCast(d));
-            try cz_exp.sub(alloc, &cz_exp, &Integer.one);
-            try cz_exp.shiftRightTrunc(alloc, &cz_exp, 1);
-        }
+        var preinv = try MonicPreinv.init(alloc, g);
+        defer preinv.deinit(alloc);
+
+        var xp_g = try xp_in.rem(alloc, g);
+        defer xp_g.deinit(alloc);
 
         var one_poly = try fromU64(alloc, g.mod, 1);
         defer one_poly.deinit(alloc);
@@ -952,30 +1605,34 @@ pub const Modular = struct {
         defer alloc.free(a_buf);
 
         while (true) {
-            // Sample random polynomial a of degree < g_deg (non-constant).
             for (0..g_deg) |i| {
                 a_buf[i] = g.mod.reduceU64(rng.int(u64));
             }
-            var a = try fromSlice(alloc, g.mod, a_buf);
+            var a = try fromSliceCanonical(alloc, g.mod, a_buf);
             defer a.deinit(alloc);
             if (a.coeffs.len <= 1) continue;
 
-            var g1 = try a.gcd(alloc, g);
-            if (g1.coeffs.len > 1 and g1.coeffs.len < g.coeffs.len) {
-                defer g1.deinit(alloc);
-                var g2 = try g.divExact(alloc, &g1);
-                defer g2.deinit(alloc);
-                try edfSplit(alloc, &g1, d, exp, rng, out);
-                try edfSplit(alloc, &g2, d, exp, rng, out);
-                return;
+            if (p <= 1000) {
+                var g1 = try a.gcd(alloc, g);
+                if (g1.coeffs.len > 1 and g1.coeffs.len < g.coeffs.len) {
+                    defer g1.deinit(alloc);
+                    var g2 = try g.divExact(alloc, &g1);
+                    defer g2.deinit(alloc);
+                    try edfSplit(alloc, &g1, &xp_g, d, exp, rng, out);
+                    try edfSplit(alloc, &g2, &xp_g, d, exp, rng, out);
+                    return;
+                }
+                g1.deinit(alloc);
             }
-            g1.deinit(alloc);
 
             var split_cand = initZero(g.mod);
             defer split_cand.deinit(alloc);
 
             if (p > 2) {
-                var pw = try a.powModInteger(alloc, &cz_exp, g);
+                // a^((p^d - 1)/2) = Norm_d(a^((p - 1)/2)) mod g!
+                var b = try powModPreinv(alloc, &a, (p - 1) >> 1, &preinv);
+                defer b.deinit(alloc);
+                var pw = try frobeniusNormPreinv(alloc, &b, &xp_g, d, &preinv);
                 defer pw.deinit(alloc);
                 split_cand = try pw.sub(alloc, &one_poly);
             } else {
@@ -984,12 +1641,14 @@ pub const Modular = struct {
                 errdefer acc.deinit(alloc);
                 var cur = try a.clone(alloc);
                 defer cur.deinit(alloc);
+                const prod_buf = try alloc.alloc(u64, 2 * g_deg);
+                defer alloc.free(prod_buf);
+                const rem_buf = try alloc.alloc(u64, g_deg);
+                defer alloc.free(rem_buf);
                 for (1..d) |_| {
-                    var sq = try cur.mul(alloc, &cur);
-                    defer sq.deinit(alloc);
-                    const next_cur = try sq.rem(alloc, g);
+                    const rlen = try preinv.mulModSlice(alloc, rem_buf, cur.coeffs, cur.coeffs, prod_buf);
                     cur.deinit(alloc);
-                    cur = next_cur;
+                    cur = try fromSliceCanonical(alloc, g.mod, rem_buf[0..rlen]);
 
                     const next_acc = try acc.add(alloc, &cur);
                     acc.deinit(alloc);
@@ -1003,8 +1662,8 @@ pub const Modular = struct {
                 defer factor1.deinit(alloc);
                 var factor2 = try g.divExact(alloc, &factor1);
                 defer factor2.deinit(alloc);
-                try edfSplit(alloc, &factor1, d, exp, rng, out);
-                try edfSplit(alloc, &factor2, d, exp, rng, out);
+                try edfSplit(alloc, &factor1, &xp_g, d, exp, rng, out);
+                try edfSplit(alloc, &factor2, &xp_g, d, exp, rng, out);
                 return;
             }
             factor1.deinit(alloc);
@@ -1018,7 +1677,7 @@ pub const Modular = struct {
         const lc = self.leadingCoeff();
         if (self.coeffs.len == 1) return .{ .leading = lc, .factors = &.{} };
 
-        var sqf = try self.squareFree(alloc);
+        var sqf = try self.squareFreeUnchecked(alloc);
         defer sqf.deinit(alloc);
 
         var irreds: std.ArrayList(Factor) = .empty;
@@ -1037,16 +1696,40 @@ pub const Modular = struct {
             var f_star = try sq_item.poly.clone(alloc);
             defer f_star.deinit(alloc);
 
-            var h = try x_poly.rem(alloc, &f_star);
+            if (f_star.coeffs.len <= 2) {
+                if (f_star.coeffs.len == 2) {
+                    var copy = try f_star.clone(alloc);
+                    errdefer copy.deinit(alloc);
+                    try irreds.append(alloc, .{ .poly = copy, .exp = sq_item.exp });
+                }
+                continue;
+            }
+
+            var preinv = try MonicPreinv.init(alloc, &f_star);
+            defer preinv.deinit(alloc);
+
+            // Compute X_p = x^p mod f_star ONCE via fast shift-and-square!
+            var xp = try xPowModPreinv(alloc, self.mod.m, &preinv);
+            defer xp.deinit(alloc);
+
+            var bsgs: ?BabyStepTable = null;
+            defer if (bsgs) |*t| t.deinit(alloc);
+
+            var h = try xp.clone(alloc);
             defer h.deinit(alloc);
 
             var d: usize = 1;
             while (f_star.degree()) |fdeg| {
                 if (fdeg < 2 * d) break;
-                // h = h^p mod f_star
-                const next_h = try h.powMod(alloc, self.mod.m, &f_star);
-                h.deinit(alloc);
-                h = next_h;
+                if (d > 1) {
+                    // h = h^p mod f_star = h(xp) mod f_star via cached Brent–Kung BSGS!
+                    if (bsgs == null) {
+                        bsgs = try BabyStepTable.init(alloc, &xp, &preinv);
+                    }
+                    const next_h = try bsgs.?.compose(alloc, h.coeffs, &preinv);
+                    h.deinit(alloc);
+                    h = next_h;
+                }
 
                 var h_minus_x = try h.sub(alloc, &x_poly);
                 defer h_minus_x.deinit(alloc);
@@ -1055,15 +1738,27 @@ pub const Modular = struct {
                 defer g.deinit(alloc);
 
                 if (g.coeffs.len > 1) {
-                    try edfSplit(alloc, &g, d, sq_item.exp, rng, &irreds);
+                    try edfSplit(alloc, &g, &xp, d, sq_item.exp, rng, &irreds);
                     const next_f = try f_star.divExact(alloc, &g);
                     f_star.deinit(alloc);
                     f_star = next_f;
 
+                    if (bsgs) |*t| {
+                        t.deinit(alloc);
+                        bsgs = null;
+                    }
+                    preinv.deinit(alloc);
+
                     if (f_star.coeffs.len > 1) {
+                        preinv = try MonicPreinv.init(alloc, &f_star);
                         const h_red = try h.rem(alloc, &f_star);
                         h.deinit(alloc);
                         h = h_red;
+                        const xp_red = try xp.rem(alloc, &f_star);
+                        xp.deinit(alloc);
+                        xp = xp_red;
+                    } else {
+                        preinv = .{ .mod = self.mod, .f = &.{}, .inv_rev_f = &.{} };
                     }
                 }
                 d += 1;
@@ -1076,7 +1771,6 @@ pub const Modular = struct {
             }
         }
 
-        // Canonical sort by (degree, coeffs).
         std.mem.sort(Factor, irreds.items, {}, struct {
             fn lessThan(_: void, a: Factor, b: Factor) bool {
                 return a.poly.compareCanonical(b.poly) == .lt;

@@ -133,6 +133,46 @@ pub const Modulus = struct {
         return if (a == 0) 0 else self.m - a;
     }
 
+    /// Shoup precomputed multiplier for a fixed scalar `b < m` (exact for `m < 2^63`).
+    pub const Precon = struct {
+        b: u64,
+        /// `floor((b * 2^64) / m)` when `m < 2^63`; unused when `m >= 2^63`.
+        b_precon: u64,
+    };
+
+    /// Precompute a Shoup multiplier for repeated modular multiplication by `b < m`.
+    pub inline fn initPrecon(self: Modulus, b: u64) Precon {
+        std.debug.assert(b < self.m);
+        if (self.m <= 1 or self.m >= (@as(u64, 1) << 63)) {
+            return .{ .b = b, .b_precon = 0 };
+        }
+        // Exact floor((b * 2^64) / m) == floor((b_norm * 2^64) / m_norm) with 0 divisions.
+        // Proof: inv_norm + 2^64 = floor((2^128 - 1) / m_norm) gives q in {q_true - 1, q_true}.
+        const b_norm: u64 = b << self.norm;
+        const q_approx: u128 = @as(u128, self.inv_norm) * @as(u128, b_norm) + (@as(u128, b_norm) << 64);
+        var q: u64 = @truncate(q_approx >> 64);
+        const r_exact: u128 = (@as(u128, b_norm) << 64) - @as(u128, q) * @as(u128, self.m_norm);
+        if (r_exact >= self.m_norm) q += 1;
+        return .{ .b = b, .b_precon = q };
+    }
+
+    /// Fast `(a * p.b) mod m` using Shoup precomputation (canonical in `[0, m)`).
+    pub inline fn mulPrecon(self: Modulus, a: u64, p: Precon) u64 {
+        if (self.m >= (@as(u64, 1) << 63)) return self.mul(a, p.b);
+        if (self.m == 1) return 0;
+        const q: u64 = @truncate((@as(u128, a) * @as(u128, p.b_precon)) >> 64);
+        var r: u64 = (a *% p.b) -% (q *% self.m);
+        if (r >= self.m) r -= self.m;
+        return r;
+    }
+
+    /// Fast `(a * p.b) mod m` returning lazy residue in `[0, 2*m)` (requires `m < 2^63`).
+    pub inline fn mulPreconLazy(self: Modulus, a: u64, p: Precon) u64 {
+        std.debug.assert(self.m < (@as(u64, 1) << 63));
+        const q: u64 = @truncate((@as(u128, a) * @as(u128, p.b_precon)) >> 64);
+        return (a *% p.b) -% (q *% self.m);
+    }
+
     /// Canonical multiplication `(a * b) mod m` for canonical `a, b < m`.
     pub inline fn mul(self: Modulus, a: u64, b: u64) u64 {
         std.debug.assert(a < self.m and b < self.m);
