@@ -283,6 +283,10 @@ pub const Integer = struct {
                     self.setSmallInPlace(allocator, @as(i64, value));
                     return;
                 }
+                if (!self.isSmall()) {
+                    try self.heapPtr().setInt(allocator, value);
+                    return;
+                }
                 var big = try lump.Int.initInt(allocator, value);
                 defer big.deinit(allocator);
                 try self.assignOwnedBig(allocator, &big);
@@ -311,6 +315,10 @@ pub const Integer = struct {
                         return;
                     }
                 }
+                if (!self.isSmall()) {
+                    try self.heapPtr().setInt(allocator, value);
+                    return;
+                }
                 var big = try lump.Int.initInt(allocator, value);
                 defer big.deinit(allocator);
                 try self.assignOwnedBig(allocator, &big);
@@ -324,6 +332,10 @@ pub const Integer = struct {
             self.setSmallInPlace(allocator, small);
             return;
         } else |_| {}
+        if (!self.isSmall()) {
+            try self.heapPtr().set(allocator, src);
+            return;
+        }
         var big_copy = try src.clone(allocator);
         defer big_copy.deinit(allocator);
         try self.assignOwnedBig(allocator, &big_copy);

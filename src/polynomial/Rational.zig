@@ -7,6 +7,7 @@
 //! - `den > 0`, `gcd(content(num), den) == 1`, and `num.isZero() => den.isOne()`.
 
 const std = @import("std");
+const lump = @import("lump");
 const Allocator = std.mem.Allocator;
 const IntegerCoeff = @import("../Integer.zig").Integer;
 const RationalCoeff = @import("../Rational.zig").Rational;
@@ -1414,13 +1415,94 @@ pub const Rational = struct {
         return self.mulLow(alloc, &inv_d, n);
     }
 
+    /// Fast pure-integer recurrence for `log(A/d) mod x^n` when `A[0] == d` and `n <= 96`:
+    /// writes `log(A/d) = sum_{k=1}^{n-1} b_k / (k * d^k) * x^k` with zero divisions/GCDs in the loop.
+    fn logSeriesRecurrence(self: *const Rational, alloc: Allocator, n: usize) Allocator.Error!Rational {
+        if (n <= 1) return initZero();
+        const m = @min(self.num.coeffs.len -| 1, n - 1);
+        if (m == 0) return initZero();
+
+        // w[j] = a_j * d^(j - 1) for j = 1..m.
+        const w = try alloc.alloc(IntegerCoeff, m + 1);
+        @memset(w, .zero);
+        defer freeIntSlice(alloc, w);
+
+        var d_pow = IntegerCoeff.one;
+        defer d_pow.deinit(alloc);
+        for (1..m + 1) |j| {
+            if (!self.num.coeffs[j].isZero()) {
+                if (d_pow.isOne()) {
+                    try w[j].set(alloc, &self.num.coeffs[j]);
+                } else {
+                    try w[j].mul(alloc, &self.num.coeffs[j], &d_pow);
+                }
+            }
+            if (j < m and !self.den.isOne()) {
+                try d_pow.mul(alloc, &d_pow, &self.den);
+            }
+        }
+
+        const b = try alloc.alloc(IntegerCoeff, n);
+        @memset(b, .zero);
+        defer freeIntSlice(alloc, b);
+
+        var k_int = IntegerCoeff.zero;
+        defer k_int.deinit(alloc);
+        for (1..n) |k| {
+            if (k <= m and !w[k].isZero()) {
+                try k_int.setU64(alloc, @intCast(k));
+                try b[k].mul(alloc, &w[k], &k_int);
+            }
+            const lim = @min(k - 1, m);
+            for (1..lim + 1) |j| {
+                if (w[j].isZero() or b[k - j].isZero()) continue;
+                try b[k].subMul(alloc, &w[j], &b[k - j]);
+            }
+        }
+
+        // Convert b_k / (k * d^k) to shared denominator D = L * d^(n-1) where L = lcm(1..n-1).
+        var lcm_val = IntegerCoeff.one;
+        defer lcm_val.deinit(alloc);
+        for (1..n) |k| {
+            if (b[k].isZero()) continue;
+            try k_int.setU64(alloc, @intCast(k));
+            try lcm_val.lcm(alloc, &lcm_val, &k_int);
+        }
+
+        const num_buf = try alloc.alloc(IntegerCoeff, n);
+        @memset(num_buf, .zero);
+        errdefer freeIntSlice(alloc, num_buf);
+
+        var d_scale = IntegerCoeff.one;
+        defer d_scale.deinit(alloc);
+        var mult = IntegerCoeff.zero;
+        defer mult.deinit(alloc);
+        var idx: usize = n;
+        while (idx > 1) {
+            idx -= 1;
+            if (!b[idx].isZero()) {
+                try k_int.setU64(alloc, @intCast(idx));
+                mult.divExact(alloc, &lcm_val, &k_int) catch unreachable;
+                if (!d_scale.isOne()) try mult.mul(alloc, &mult, &d_scale);
+                try num_buf[idx].mul(alloc, &b[idx], &mult);
+            }
+            if (!self.den.isOne()) try d_scale.mul(alloc, &d_scale, &self.den);
+        }
+        // After idx = 1, d_scale == d^(n - 1).
+        var den_out = IntegerCoeff.zero;
+        errdefer den_out.deinit(alloc);
+        try den_out.mul(alloc, &lcm_val, &d_scale);
+        var num_poly = try polyIntFromOwned(alloc, num_buf);
+        errdefer num_poly.deinit(alloc);
+        return fromNumDenCanonical(alloc, &num_poly, &den_out);
+    }
+
     /// Formal logarithm `log(self) mod x^n` (requires `self(0) == 1`).
     pub fn logSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (!c0.isOne()) return error.InvalidSeriesConstant;
+        if (self.num.coeffs.len == 0 or !self.num.coeffs[0].eql(&self.den)) return error.InvalidSeriesConstant;
         if (n == 1) return initZero();
+        if (n <= 96) return self.logSeriesRecurrence(alloc, n);
 
         var f_tr = try self.truncate(alloc, n);
         defer f_tr.deinit(alloc);
@@ -1584,12 +1666,99 @@ pub const Rational = struct {
         return g;
     }
 
-    /// Formal inverse square root `1 / sqrt(self) mod x^n` via half-size pure-integer Newton
-    /// (requires `self(0) == 1`).
+    /// Unified pure-integer differential-equation recurrence for `sqrt(A/d)` (`j_mult = 3`)
+    /// and `1 / sqrt(A/d)` (`j_mult = 1`) when `A[0] == d` and `n <= 64`:
+    /// writes `Y(x) = sum_{k=0}^{n-1} b_k / ((2d)^k * k!) * x^k` with zero divisions/GCDs in the loop.
+    fn sqrtInvSqrtRecurrence(self: *const Rational, alloc: Allocator, n: usize, comptime j_mult: i64) Allocator.Error!Rational {
+        if (n == 1) return fromI64(alloc, 1);
+        const m = @min(self.num.coeffs.len -| 1, n - 1);
+        if (m == 0) return fromI64(alloc, 1);
+
+        var two_d = IntegerCoeff.zero;
+        defer two_d.deinit(alloc);
+        try two_d.shiftLeft(alloc, &self.den, 1);
+
+        // w[j] = a_j * (2d)^(j - 1) for j = 1..m.
+        const w = try alloc.alloc(IntegerCoeff, m + 1);
+        @memset(w, .zero);
+        defer freeIntSlice(alloc, w);
+        var td_pow = IntegerCoeff.one;
+        defer td_pow.deinit(alloc);
+        for (1..m + 1) |j| {
+            if (!self.num.coeffs[j].isZero()) {
+                if (td_pow.isOne()) {
+                    try w[j].set(alloc, &self.num.coeffs[j]);
+                } else {
+                    try w[j].mul(alloc, &self.num.coeffs[j], &td_pow);
+                }
+            }
+            if (j < m) try td_pow.mul(alloc, &td_pow, &two_d);
+        }
+
+        const b = try alloc.alloc(IntegerCoeff, n);
+        @memset(b, .zero);
+        defer freeIntSlice(alloc, b);
+        b[0] = .one;
+
+        var ff = IntegerCoeff.one;
+        defer ff.deinit(alloc);
+        var coeff_int = IntegerCoeff.zero;
+        defer coeff_int.deinit(alloc);
+        var term = IntegerCoeff.zero;
+        defer term.deinit(alloc);
+        var kmj = IntegerCoeff.zero;
+        defer kmj.deinit(alloc);
+
+        for (1..n) |k| {
+            const lim = @min(k, m);
+            try ff.setI64(alloc, 1);
+            for (1..lim + 1) |j| {
+                if (j > 1) {
+                    try kmj.setU64(alloc, @intCast(k - j + 1));
+                    try ff.mul(alloc, &ff, &kmj);
+                }
+                const c_jk: i64 = j_mult * @as(i64, @intCast(j)) - 2 * @as(i64, @intCast(k));
+                if (c_jk == 0 or w[j].isZero() or b[k - j].isZero()) continue;
+                try coeff_int.setI64(alloc, c_jk);
+                try term.mul(alloc, &w[j], &coeff_int);
+                if (!ff.isOne()) try term.mul(alloc, &term, &ff);
+                try b[k].addMul(alloc, &term, &b[k - j]);
+            }
+        }
+
+        // Convert b_k / ((2d)^k * k!) to shared denominator D = (2d)^(n-1) * (n-1)!.
+        const num_buf = try alloc.alloc(IntegerCoeff, n);
+        @memset(num_buf, .zero);
+        errdefer freeIntSlice(alloc, num_buf);
+
+        var scale_k = IntegerCoeff.one;
+        defer scale_k.deinit(alloc);
+        var k_int = IntegerCoeff.zero;
+        defer k_int.deinit(alloc);
+        var idx: usize = n;
+        while (idx > 0) {
+            idx -= 1;
+            if (!b[idx].isZero()) try num_buf[idx].mul(alloc, &b[idx], &scale_k);
+            if (idx > 0) {
+                try k_int.setU64(alloc, @intCast(idx));
+                try scale_k.mul(alloc, &scale_k, &k_int);
+                try scale_k.mul(alloc, &scale_k, &two_d);
+            }
+        }
+
+        var den_out = try scale_k.clone(alloc);
+        errdefer den_out.deinit(alloc);
+        var poly_num = try polyIntFromOwned(alloc, num_buf);
+        errdefer poly_num.deinit(alloc);
+        return fromNumDenCanonical(alloc, &poly_num, &den_out);
+    }
+
+    /// Formal inverse square root `1 / sqrt(self) mod x^n` (requires `self(0) == 1`).
     pub fn invSqrtSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
         if (self.num.coeffs.len == 0 or !self.num.coeffs[0].eql(&self.den)) return error.InvalidSeriesConstant;
         if (n == 1) return fromI64(alloc, 1);
+        if (n <= 64) return self.sqrtInvSqrtRecurrence(alloc, n, 1);
 
         // Pure-integer half-size Newton: maintain H_num / H_den with F * H^2 ≡ 1 (mod x^k).
         // Let A = self.num, d = self.den. Then A * H_num^2 ≡ d * H_den^2 (mod x^k).
@@ -1645,27 +1814,41 @@ pub const Rational = struct {
         return .{ .num = h_num, .den = h_den };
     }
 
-    /// Formal square root `sqrt(self) mod x^n` via pure-integer Newton iteration (requires `self(0) == 1`).
+    /// Formal square root `sqrt(self) mod x^n` (requires `self(0) == 1`).
     pub fn sqrtSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
         if (self.num.coeffs.len == 0 or !self.num.coeffs[0].eql(&self.den)) return error.InvalidSeriesConstant;
         if (n == 1) return fromI64(alloc, 1);
+        if (n <= 64) return self.sqrtInvSqrtRecurrence(alloc, n, 3);
 
         var h = try self.invSqrtSeries(alloc, n);
         defer h.deinit(alloc);
         return self.mulLow(alloc, &h, n);
     }
 
-    /// Unified pure-integer differential-equation recurrence for `sin/cos` (`sign = -1`)
-    /// and `sinh/cosh` (`sign = +1`): zero divisions and zero Rational GCDs inside the loop!
-    fn trigHypRecurrence(self: *const Rational, alloc: Allocator, n: usize, comptime cos_sign: i8) Allocator.Error!SinCos {
+    /// Unified pure-integer differential-equation recurrence for `sin/cos` (`cos_sign = -1`)
+    /// and `sinh/cosh` (`cos_sign = +1`): zero divisions and zero Rational GCDs inside the loop!
+    fn trigHypRecurrence(
+        self: *const Rational,
+        alloc: Allocator,
+        n: usize,
+        comptime cos_sign: i8,
+        comptime want_sin: bool,
+        comptime want_cos: bool,
+    ) Allocator.Error!SinCos {
         if (n == 0) return .{ .sin = initZero(), .cos = initZero() };
         if (n == 1) {
-            return .{ .sin = initZero(), .cos = try fromI64(alloc, 1) };
+            return .{
+                .sin = initZero(),
+                .cos = if (want_cos) try fromI64(alloc, 1) else initZero(),
+            };
         }
         const m = @min(self.num.coeffs.len -| 1, n - 1);
         if (m == 0) {
-            return .{ .sin = initZero(), .cos = try fromI64(alloc, 1) };
+            return .{
+                .sin = initZero(),
+                .cos = if (want_cos) try fromI64(alloc, 1) else initZero(),
+            };
         }
 
         // Precompute w[j] = j * c_j * d^(j - 1) for j = 1..m.
@@ -1712,11 +1895,14 @@ pub const Rational = struct {
                     try ff.mul(alloc, &ff, &kmj);
                 }
                 if (w[j].isZero()) continue;
+                const need_s = want_sin or k + 1 < n;
+                const need_c = want_cos or k + 1 < n;
+                if (!need_s and !need_c) continue;
                 try term.mul(alloc, &w[j], &ff);
-                if (!cb[k - j].isZero()) {
+                if (need_s and !cb[k - j].isZero()) {
                     try sb[k].addMul(alloc, &term, &cb[k - j]);
                 }
-                if (!sb[k - j].isZero()) {
+                if (need_c and !sb[k - j].isZero()) {
                     if (cos_sign < 0) {
                         try cb[k].subMul(alloc, &term, &sb[k - j]);
                     } else {
@@ -1726,12 +1912,12 @@ pub const Rational = struct {
             }
         }
 
-        const s_num_buf = try alloc.alloc(IntegerCoeff, n);
-        @memset(s_num_buf, .zero);
-        errdefer freeIntSlice(alloc, s_num_buf);
-        const c_num_buf = try alloc.alloc(IntegerCoeff, n);
-        @memset(c_num_buf, .zero);
-        errdefer freeIntSlice(alloc, c_num_buf);
+        const s_num_buf = if (want_sin) try alloc.alloc(IntegerCoeff, n) else &[_]IntegerCoeff{};
+        if (want_sin) @memset(s_num_buf, .zero);
+        errdefer if (want_sin) freeIntSlice(alloc, s_num_buf);
+        const c_num_buf = if (want_cos) try alloc.alloc(IntegerCoeff, n) else &[_]IntegerCoeff{};
+        if (want_cos) @memset(c_num_buf, .zero);
+        errdefer if (want_cos) freeIntSlice(alloc, c_num_buf);
 
         var scale_k = IntegerCoeff.one;
         defer scale_k.deinit(alloc);
@@ -1741,8 +1927,8 @@ pub const Rational = struct {
         var idx: usize = n;
         while (idx > 0) {
             idx -= 1;
-            if (!sb[idx].isZero()) try s_num_buf[idx].mul(alloc, &sb[idx], &scale_k);
-            if (!cb[idx].isZero()) try c_num_buf[idx].mul(alloc, &cb[idx], &scale_k);
+            if (want_sin and !sb[idx].isZero()) try s_num_buf[idx].mul(alloc, &sb[idx], &scale_k);
+            if (want_cos and !cb[idx].isZero()) try c_num_buf[idx].mul(alloc, &cb[idx], &scale_k);
             if (idx > 0) {
                 try k_int.setU64(alloc, @intCast(idx));
                 try scale_k.mul(alloc, &scale_k, &k_int);
@@ -1750,19 +1936,24 @@ pub const Rational = struct {
             }
         }
 
-        var s_poly = try polyIntFromOwned(alloc, s_num_buf);
-        errdefer s_poly.deinit(alloc);
-        var c_poly = try polyIntFromOwned(alloc, c_num_buf);
-        errdefer c_poly.deinit(alloc);
-
-        var s_den = try scale_k.clone(alloc);
-        errdefer s_den.deinit(alloc);
-        var c_den = try scale_k.clone(alloc);
-        errdefer c_den.deinit(alloc);
-
-        var sin_p = try fromNumDenCanonical(alloc, &s_poly, &s_den);
+        var sin_p = initZero();
         errdefer sin_p.deinit(alloc);
-        const cos_p = try fromNumDenCanonical(alloc, &c_poly, &c_den);
+        if (want_sin) {
+            var s_poly = try polyIntFromOwned(alloc, s_num_buf);
+            errdefer s_poly.deinit(alloc);
+            var s_den = try scale_k.clone(alloc);
+            errdefer s_den.deinit(alloc);
+            sin_p = try fromNumDenCanonical(alloc, &s_poly, &s_den);
+        }
+
+        var cos_p = initZero();
+        if (want_cos) {
+            var c_poly = try polyIntFromOwned(alloc, c_num_buf);
+            errdefer c_poly.deinit(alloc);
+            var c_den = try scale_k.clone(alloc);
+            errdefer c_den.deinit(alloc);
+            cos_p = try fromNumDenCanonical(alloc, &c_poly, &c_den);
+        }
         return .{ .sin = sin_p, .cos = cos_p };
     }
 
@@ -1770,18 +1961,20 @@ pub const Rational = struct {
     pub fn sinCosSeries(self: *const Rational, alloc: Allocator, n: usize) Error!SinCos {
         if (n == 0) return .{ .sin = initZero(), .cos = initZero() };
         if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
-        return self.trigHypRecurrence(alloc, n, -1);
+        return self.trigHypRecurrence(alloc, n, -1, true, true);
     }
 
     pub fn sinSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
-        var sc = try self.sinCosSeries(alloc, n);
-        sc.cos.deinit(alloc);
+        if (n == 0) return initZero();
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
+        const sc = try self.trigHypRecurrence(alloc, n, -1, true, false);
         return sc.sin;
     }
 
     pub fn cosSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
-        var sc = try self.sinCosSeries(alloc, n);
-        sc.sin.deinit(alloc);
+        if (n == 0) return initZero();
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
+        const sc = try self.trigHypRecurrence(alloc, n, -1, false, true);
         return sc.cos;
     }
 
@@ -1841,20 +2034,22 @@ pub const Rational = struct {
     pub fn sinhCoshSeries(self: *const Rational, alloc: Allocator, n: usize) Error!struct { sinh: Rational, cosh: Rational } {
         if (n == 0) return .{ .sinh = initZero(), .cosh = initZero() };
         if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
-        const sc = try self.trigHypRecurrence(alloc, n, 1);
+        const sc = try self.trigHypRecurrence(alloc, n, 1, true, true);
         return .{ .sinh = sc.sin, .cosh = sc.cos };
     }
 
     pub fn sinhSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
-        var sc = try self.sinhCoshSeries(alloc, n);
-        sc.cosh.deinit(alloc);
-        return sc.sinh;
+        if (n == 0) return initZero();
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
+        const sc = try self.trigHypRecurrence(alloc, n, 1, true, false);
+        return sc.sin;
     }
 
     pub fn coshSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
-        var sc = try self.sinhCoshSeries(alloc, n);
-        sc.sinh.deinit(alloc);
-        return sc.cosh;
+        if (n == 0) return initZero();
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
+        const sc = try self.trigHypRecurrence(alloc, n, 1, false, true);
+        return sc.cos;
     }
 
     pub fn tanhSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
@@ -2030,24 +2225,32 @@ pub const Rational = struct {
         var x_poly = try fromI64Slice(alloc, &.{ 0, 1 });
         defer x_poly.deinit(alloc);
 
+        var f_tr = try self.truncate(alloc, n);
+        defer f_tr.deinit(alloc);
+        var df = try f_tr.derivative(alloc);
+        defer df.deinit(alloc);
+
         var k: usize = 2;
         while (k < n) {
             const k2 = @min(2 * k, n);
-            var fg = try self.composeSeries(alloc, &g, k2);
+            const hi = k2 - k;
+            var fg = try f_tr.composeSeries(alloc, &g, k2);
             defer fg.deinit(alloc);
-            var f_tr = try self.truncate(alloc, k2 + 1);
-            defer f_tr.deinit(alloc);
-            var df = try f_tr.derivative(alloc);
-            defer df.deinit(alloc);
-            var dfg = try df.composeSeries(alloc, &g, k2);
-            defer dfg.deinit(alloc);
             var diff = try fg.sub(alloc, &x_poly);
             defer diff.deinit(alloc);
-            var step = try diff.divSeries(alloc, &dfg, k2);
-            defer step.deinit(alloc);
-            const next_g = try g.sub(alloc, &step);
-            g.deinit(alloc);
-            g = next_g;
+            var diff_hi = try diff.shiftRight(alloc, k);
+            defer diff_hi.deinit(alloc);
+            if (!diff_hi.isZero()) {
+                var dfg = try df.composeSeries(alloc, &g, hi);
+                defer dfg.deinit(alloc);
+                var step_hi = try diff_hi.divSeries(alloc, &dfg, hi);
+                defer step_hi.deinit(alloc);
+                var step = try step_hi.shiftLeft(alloc, k);
+                defer step.deinit(alloc);
+                const next_g = try g.sub(alloc, &step);
+                g.deinit(alloc);
+                g = next_g;
+            }
             k = k2;
         }
         return g;
@@ -2066,43 +2269,29 @@ pub const Rational = struct {
         @memset(buf, .zero);
         errdefer freeIntSlice(alloc, buf);
 
-        // Compute leading coefficient of 2^n * P_n(x): c_n = binom(2n, n).
-        var c = IntegerCoeff.one;
+        // Exact 2-adic valuation of 2^n * P_n(x) is identically popcount(n), so shift binom(2n, n)
+        // right by popcount(n) once up front (zero post-loop shifts, zero promote/demote thrashing!).
+        const shift: usize = @popCount(n);
+        var c = lump.Int.zero;
         defer c.deinit(alloc);
-        var num_t = IntegerCoeff.zero;
-        defer num_t.deinit(alloc);
-        var den_t = IntegerCoeff.zero;
-        defer den_t.deinit(alloc);
+        try c.setInt(alloc, @as(u64, 1));
         for (1..n + 1) |j| {
-            try num_t.setU64(alloc, @intCast(2 * (2 * j - 1)));
-            try c.mul(alloc, &c, &num_t);
-            try den_t.setU64(alloc, @intCast(j));
-            c.divExact(alloc, &c, &den_t) catch unreachable;
+            try c.mulU64(alloc, &c, @intCast(2 * (2 * j - 1)));
+            c.divExactU64(alloc, &c, @intCast(j)) catch unreachable;
         }
+        try c.shiftRightTruncating(alloc, &c, shift);
+        try buf[n].setBig(alloc, &c);
 
-        buf[n] = try c.clone(alloc);
-        var min_tz: usize = c.trailingZeros();
         const half = n / 2;
         for (0..half) |k| {
             const deg = n - 2 * k;
             // c_{deg - 2} = -c_{deg} * deg * (deg - 1) / (2 * (k + 1) * (2*n - 2*k - 1))
-            try num_t.setU64(alloc, @as(u64, @intCast(deg)) * @as(u64, @intCast(deg - 1)));
-            try c.mul(alloc, &c, &num_t);
-            try den_t.setU64(alloc, @as(u64, @intCast(2 * (k + 1))) * @as(u64, @intCast(2 * n - 2 * k - 1)));
-            c.divExact(alloc, &c, &den_t) catch unreachable;
-            try c.negate(alloc);
-            buf[deg - 2] = try c.clone(alloc);
-            const tz = c.trailingZeros();
-            if (tz < min_tz) min_tz = tz;
+            try c.mulU64(alloc, &c, @as(u64, @intCast(deg)) * @as(u64, @intCast(deg - 1)));
+            c.divExactU64(alloc, &c, @as(u64, @intCast(2 * (k + 1))) * @as(u64, @intCast(2 * n - 2 * k - 1))) catch unreachable;
+            c.negate();
+            try buf[deg - 2].setBig(alloc, &c);
         }
 
-        const shift = @min(min_tz, n);
-        if (shift > 0) {
-            for (0..half + 1) |k| {
-                const idx = n - 2 * k;
-                try buf[idx].shiftRightTrunc(alloc, &buf[idx], shift);
-            }
-        }
         var den_out = IntegerCoeff.one;
         errdefer den_out.deinit(alloc);
         if (n > shift) try den_out.shiftLeft(alloc, &den_out, n - shift);
@@ -2119,25 +2308,20 @@ pub const Rational = struct {
         errdefer freeIntSlice(alloc, buf);
 
         // Leading coeff c_n = 2^(n - 1).
-        var c = IntegerCoeff.one;
+        var c = lump.Int.zero;
         defer c.deinit(alloc);
+        try c.setInt(alloc, @as(u64, 1));
         try c.shiftLeft(alloc, &c, n - 1);
-        buf[n] = try c.clone(alloc);
+        try buf[n].setBig(alloc, &c);
 
-        var num_t = IntegerCoeff.zero;
-        defer num_t.deinit(alloc);
-        var den_t = IntegerCoeff.zero;
-        defer den_t.deinit(alloc);
         const half = n / 2;
         for (1..half + 1) |k| {
             // c_{n - 2k} = -c_{n - 2k + 2} * (n - 2k + 2) * (n - 2k + 1) / (4 * k * (n - k))
             const d_prev = n - 2 * k + 2;
-            try num_t.setU64(alloc, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
-            try c.mul(alloc, &c, &num_t);
-            try den_t.setU64(alloc, @as(u64, @intCast(4 * k)) * @as(u64, @intCast(n - k)));
-            c.divExact(alloc, &c, &den_t) catch unreachable;
-            try c.negate(alloc);
-            buf[n - 2 * k] = try c.clone(alloc);
+            try c.mulU64(alloc, &c, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
+            c.divExactU64(alloc, &c, @as(u64, @intCast(4 * k)) * @as(u64, @intCast(n - k))) catch unreachable;
+            c.negate();
+            try buf[n - 2 * k].setBig(alloc, &c);
         }
         return .{ .num = .{ .coeffs = buf }, .den = .one };
     }
@@ -2151,26 +2335,19 @@ pub const Rational = struct {
         @memset(buf, .zero);
         errdefer freeIntSlice(alloc, buf);
 
-        // Leading coeff c_n = 2^n.
-        var c = IntegerCoeff.one;
+        var c = lump.Int.zero;
         defer c.deinit(alloc);
+        try c.setInt(alloc, @as(u64, 1));
         try c.shiftLeft(alloc, &c, n);
-        buf[n] = try c.clone(alloc);
+        try buf[n].setBig(alloc, &c);
 
-        var num_t = IntegerCoeff.zero;
-        defer num_t.deinit(alloc);
-        var den_t = IntegerCoeff.zero;
-        defer den_t.deinit(alloc);
         const half = n / 2;
         for (1..half + 1) |k| {
-            // c_{n - 2k} = -c_{n - 2k + 2} * (n - 2k + 2) * (n - 2k + 1) / (4 * k * (n - k + 1))
             const d_prev = n - 2 * k + 2;
-            try num_t.setU64(alloc, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
-            try c.mul(alloc, &c, &num_t);
-            try den_t.setU64(alloc, @as(u64, @intCast(4 * k)) * @as(u64, @intCast(n - k + 1)));
-            c.divExact(alloc, &c, &den_t) catch unreachable;
-            try c.negate(alloc);
-            buf[n - 2 * k] = try c.clone(alloc);
+            try c.mulU64(alloc, &c, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
+            c.divExactU64(alloc, &c, @as(u64, @intCast(4 * k)) * @as(u64, @intCast(n - k + 1))) catch unreachable;
+            c.negate();
+            try buf[n - 2 * k].setBig(alloc, &c);
         }
         return .{ .num = .{ .coeffs = buf }, .den = .one };
     }
@@ -2184,26 +2361,19 @@ pub const Rational = struct {
         @memset(buf, .zero);
         errdefer freeIntSlice(alloc, buf);
 
-        // Leading coeff c_n = 2^n.
-        var c = IntegerCoeff.one;
+        var c = lump.Int.zero;
         defer c.deinit(alloc);
+        try c.setInt(alloc, @as(u64, 1));
         try c.shiftLeft(alloc, &c, n);
-        buf[n] = try c.clone(alloc);
+        try buf[n].setBig(alloc, &c);
 
-        var num_t = IntegerCoeff.zero;
-        defer num_t.deinit(alloc);
-        var den_t = IntegerCoeff.zero;
-        defer den_t.deinit(alloc);
         const half = n / 2;
         for (1..half + 1) |k| {
-            // c_{n - 2k} = -c_{n - 2k + 2} * (n - 2k + 2) * (n - 2k + 1) / (4 * k)
             const d_prev = n - 2 * k + 2;
-            try num_t.setU64(alloc, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
-            try c.mul(alloc, &c, &num_t);
-            try den_t.setU64(alloc, @intCast(4 * k));
-            c.divExact(alloc, &c, &den_t) catch unreachable;
-            try c.negate(alloc);
-            buf[n - 2 * k] = try c.clone(alloc);
+            try c.mulU64(alloc, &c, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
+            c.divExactU64(alloc, &c, @intCast(4 * k)) catch unreachable;
+            c.negate();
+            try buf[n - 2 * k].setBig(alloc, &c);
         }
         return .{ .num = .{ .coeffs = buf }, .den = .one };
     }
