@@ -82,6 +82,15 @@ const NttPrime49 = struct {
         return r;
     }
 
+    /// Fast pseudo-Mersenne reduction `x mod p` for `p = 2^49 - c` (`c < 2^23`):
+    /// zero divisions — 1 shift, 1 mask, 1 multiply, 1 add, 1 conditional subtract!
+    inline fn modU64(comptime self: NttPrime49, x: u64) u64 {
+        const c: u64 = (@as(u64, 1) << 49) - self.p;
+        const mask49: u64 = (@as(u64, 1) << 49) - 1;
+        const r: u64 = (x & mask49) + (x >> 49) * c;
+        return if (r >= self.p) r - self.p else r;
+    }
+
     /// Map canonical `x in [0, p)` to centered integer `f64` in `[-p/2, p/2]`.
     inline fn toCentered(comptime self: NttPrime49, x: u64) f64 {
         if (x > self.half_p) {
@@ -266,8 +275,8 @@ fn forwardDif49(comptime prime: NttPrime49, a: []f64, w_fwd: []const f64, wp_fwd
         const half = len >> 1;
         const wf = w_fwd[half .. 2 * half];
         const wpf = wp_fwd[half .. 2 * half];
-        if ((stage & 1) == 0) {
-            // Even stage: invariant |a[k]| <= P -> u+v in [-2P, 2P], u-v in [-2P, 2P] -> mulFma in (-P, P).
+        if ((stage % 3) != 1) {
+            // Lazy stage: |u|, |v| <= 2P (stage 0) or <= 1.02P (stage 2/3) -> outputs <= 2.04P, 0 reduceVec!
             var i: usize = 0;
             while (i < n) : (i += len) {
                 var j: usize = 0;
@@ -281,16 +290,17 @@ fn forwardDif49(comptime prime: NttPrime49, a: []f64, w_fwd: []const f64, wp_fwd
                 }
             }
         } else {
-            // Odd stage: invariant |a[k]| <= 2P -> reduce u,v to [-0.5P, 0.5P] -> outputs in [-P, P].
+            // Reduction stage (every 3rd stage): |u|, |v| <= 2.04P -> |u ± v| <= 4.08P < 2^52.
+            // Reduce only `u + v` (1 reduceVec instead of 2!); `mulFmaVec` reduces `u - v` directly!
             var i: usize = 0;
             while (i < n) : (i += len) {
                 var j: usize = 0;
                 while (j < half) : (j += 4) {
-                    const u = prime.reduceVec(a[i + j ..][0..4].*);
-                    const v = prime.reduceVec(a[i + j + half ..][0..4].*);
+                    const u: Vec4f64 = a[i + j ..][0..4].*;
+                    const v: Vec4f64 = a[i + j + half ..][0..4].*;
                     const wv: Vec4f64 = wf[j..][0..4].*;
                     const wpv: Vec4f64 = wpf[j..][0..4].*;
-                    a[i + j ..][0..4].* = u + v;
+                    a[i + j ..][0..4].* = prime.reduceVec(u + v);
                     a[i + j + half ..][0..4].* = prime.mulFmaVec(u - v, wv, wpv);
                 }
             }
@@ -370,8 +380,8 @@ fn inverseDit49(comptime prime: NttPrime49, a: []f64, log_n: u5, w_inv: []const 
         const half = len >> 1;
         const wi = w_inv[half .. 2 * half];
         const wpi = wp_inv[half .. 2 * half];
-        if ((stage & 1) == 0) {
-            // Even stage: |u| < 1.25P, |t| < 0.75P => outputs < 2.0P (0 reduceVec!)
+        if ((stage & 3) != 3) {
+            // Lazy stages 0, 1, 2: |u| <= 2.04P, |t| <= 0.51P => outputs <= 2.55P (0 reduceVec!)
             var i: usize = 0;
             while (i < n) : (i += len) {
                 var j: usize = 0;
@@ -385,7 +395,7 @@ fn inverseDit49(comptime prime: NttPrime49, a: []f64, log_n: u5, w_inv: []const 
                 }
             }
         } else {
-            // Odd stage: |x|, |y| < 2.0P -> reduce u to <= 0.5P, |t| < 0.75P => outputs < 1.25P!
+            // Reduction stage (every 4th stage): reduce u to <= 0.5P, |t| <= 0.51P => outputs <= 1.01P!
             var i: usize = 0;
             while (i < n) : (i += len) {
                 var j: usize = 0;
@@ -419,13 +429,12 @@ fn inverseDit49(comptime prime: NttPrime49, a: []f64, log_n: u5, w_inv: []const 
 }
 
 fn loadFolded49(comptime prime: NttPrime49, buf: []f64, src: []const u64, n: usize, small_input: bool) void {
-    const p = prime.p;
     const p_f = prime.p_f;
     const first_len = @min(src.len, n);
     if (small_input) {
         for (0..first_len) |i| buf[i] = @floatFromInt(src[i]);
     } else {
-        for (0..first_len) |i| buf[i] = prime.toCentered(src[i] % p);
+        for (0..first_len) |i| buf[i] = prime.toCentered(prime.modU64(src[i]));
     }
     if (first_len < n) {
         @memset(buf[first_len..n], 0.0);
@@ -438,7 +447,7 @@ fn loadFolded49(comptime prime: NttPrime49, buf: []f64, src: []const u64, n: usi
                 const add_v: f64 = if (small_input)
                     @floatFromInt(src[pos + k])
                 else
-                    prime.toCentered(src[pos + k] % p);
+                    prime.toCentered(prime.modU64(src[pos + k]));
                 var s = buf[k] + add_v;
                 if (s > p_f) s -= p_f else if (s < -p_f) s += p_f;
                 buf[k] = s;
@@ -541,11 +550,24 @@ fn reconstructCrt49(comptime K: usize, mod: Modulus, dst: []u64, res: [K][]const
 
         inline for (1..K) |j| {
             const pj = PRIMES49[j].p;
-            var sum: u128 = 0;
-            inline for (0..j) |i| {
-                sum += @as(u128, c[i]) * @as(u128, CRT49.prod_mod[j][i]);
-            }
-            const t: u64 = p_mods[j].reduceU128(sum);
+            const t: u64 = if (j == 1)
+                (if (c[0] >= pj) c[0] - pj else c[0])
+            else blk_t: {
+                var sum: u128 = 0;
+                inline for (0..j) |i| {
+                    sum += @as(u128, c[i]) * @as(u128, CRT49.prod_mod[j][i]);
+                }
+                if (j == 2) {
+                    // CRT49.prod_mod[2][0] == 1, prod_mod[2][1] == P0 - P2 < 2^30 => sum < 2^79:
+                    // two-step pseudo-Mersenne reduction mod P2 = 2^49 - c2 (zero Modulus.reduceU128!).
+                    const c2: u64 = (@as(u64, 1) << 49) - pj;
+                    const mask49: u64 = (@as(u64, 1) << 49) - 1;
+                    const lo: u64 = @truncate(sum & mask49);
+                    const hi: u64 = @intCast(sum >> 49);
+                    break :blk_t PRIMES49[2].modU64(lo + hi * c2);
+                }
+                break :blk_t p_mods[j].reduceU128(sum);
+            };
             const rj = res[j][idx];
             const diff: u64 = if (rj >= t) rj - t else rj + pj - t;
             c[j] = p_mods[j].mulPrecon(diff, inv_precons[j]);

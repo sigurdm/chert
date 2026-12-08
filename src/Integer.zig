@@ -1337,6 +1337,34 @@ pub const Integer = struct {
             self.setSmallInPlace(allocator, 0);
             return;
         }
+        if (a.isSmall() and b.isSmall()) {
+            const ua: u64 = @abs(a.smallVal());
+            const ub: u64 = @abs(b.smallVal());
+            const g = std.math.gcd(ua, ub);
+            const prod: u128 = @as(u128, ua / g) * @as(u128, ub);
+            if (prod <= @as(u128, @intCast(max_small))) {
+                self.setSmallInPlace(allocator, @intCast(prod));
+                return;
+            }
+            try self.setInt(allocator, prod);
+            return;
+        }
+        if (!self.isSmall() and b.isSmall()) {
+            const ub: u64 = @abs(b.smallVal());
+            if (ub == 1) {
+                try self.abs(allocator, a);
+                return;
+            }
+            var sa: [1]lump.Limb = undefined;
+            const ba = a.asBig(&sa);
+            const rem = lump.limbs.modLimb(ba.limbs(), ub);
+            const g = std.math.gcd(ub, rem);
+            const mult = ub / g;
+            if (self != a) try self.heapPtr().set(allocator, ba.asInt());
+            self.heapPtr().absInPlace();
+            if (mult != 1) try self.heapPtr().mulU64(allocator, self.heapPtr(), mult);
+            return;
+        }
         var s1: [1]lump.Limb = undefined;
         var s2: [1]lump.Limb = undefined;
         const ba = a.asBig(&s1);

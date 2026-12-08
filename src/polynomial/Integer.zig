@@ -412,25 +412,34 @@ pub const Integer = struct {
         if (all_small and max_a + max_b + len_bits <= 62) {
             const out_len = a.len + b.len - 1;
             var sa_stack: [128]i64 = undefined;
-            var sb_stack: [128]i64 = undefined;
+            var sbr_stack: [128]i64 = undefined;
             const sa: []i64 = if (a.len <= 128) sa_stack[0..a.len] else try alloc.alloc(i64, a.len);
             defer if (a.len > 128) alloc.free(sa);
-            const sb: []i64 = if (b.len <= 128) sb_stack[0..b.len] else try alloc.alloc(i64, b.len);
-            defer if (b.len > 128) alloc.free(sb);
+            const sbr: []i64 = if (b.len <= 128) sbr_stack[0..b.len] else try alloc.alloc(i64, b.len);
+            defer if (b.len > 128) alloc.free(sbr);
             for (a, 0..) |c, i| sa[i] = c.smallVal();
-            for (b, 0..) |c, j| sb[j] = c.smallVal();
+            for (0..b.len) |j| sbr[j] = b[b.len - 1 - j].smallVal();
+            const bm1 = b.len - 1;
             for (0..out_len) |k| {
                 const i_lo: usize = if (k >= b.len) k - b.len + 1 else 0;
                 const i_hi: usize = @min(k + 1, a.len);
+                const cnt = i_hi - i_lo;
+                const pa = sa[i_lo..i_hi];
+                // b[k - (i_lo + t)] == sbr[(bm1 - k + i_lo) + t]
+                const pb = sbr[bm1 + i_lo - k .. bm1 + i_lo - k + cnt];
                 var acc0: i64 = 0;
                 var acc1: i64 = 0;
-                var i = i_lo;
-                while (i + 2 <= i_hi) : (i += 2) {
-                    acc0 += sa[i] * sb[k - i];
-                    acc1 += sa[i + 1] * sb[k - i - 1];
+                var acc2: i64 = 0;
+                var acc3: i64 = 0;
+                var t: usize = 0;
+                while (t + 4 <= cnt) : (t += 4) {
+                    acc0 += pa[t] * pb[t];
+                    acc1 += pa[t + 1] * pb[t + 1];
+                    acc2 += pa[t + 2] * pb[t + 2];
+                    acc3 += pa[t + 3] * pb[t + 3];
                 }
-                var acc: i64 = acc0 + acc1;
-                if (i < i_hi) acc += sa[i] * sb[k - i];
+                var acc: i64 = acc0 + acc1 + acc2 + acc3;
+                while (t < cnt) : (t += 1) acc += pa[t] * pb[t];
                 if (acc != 0) dst[k] = try IntegerCoeff.initI64(alloc, acc);
             }
             return;
@@ -1246,7 +1255,7 @@ pub const Integer = struct {
             return taylorShiftHornerSlice(alloc, slice, c);
         }
         // Balanced power-of-2 split <= slice.len / 2 (avoids computing (x+c)^64 for deg=64!).
-        const k: u6 = @intCast(63 - @clz(@as(u64, slice.len >> 1)));
+        const k: std.math.Log2Int(usize) = @intCast((@bitSizeOf(usize) - 1) - @clz(slice.len >> 1));
         const split: usize = @as(usize, 1) << k;
 
         var lo = try taylorShiftRec(alloc, slice[0..split], c, shift_pows);
@@ -1267,7 +1276,7 @@ pub const Integer = struct {
         if (self.coeffs.len <= 16) {
             return taylorShiftHornerSlice(alloc, self.coeffs, c);
         }
-        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len >> 1)));
+        const max_k: usize = (@bitSizeOf(usize) - 1) - @clz(self.coeffs.len >> 1);
         const shift_pows = try alloc.alloc(Integer, max_k + 1);
         for (shift_pows) |*sp| sp.* = initZero();
         defer {
@@ -1363,7 +1372,7 @@ pub const Integer = struct {
             }
             return res;
         }
-        const k: u6 = @intCast(63 - @clz(@as(u64, len >> 1)));
+        const k: std.math.Log2Int(usize) = @intCast((@bitSizeOf(usize) - 1) - @clz(len >> 1));
         const split: usize = @as(usize, 1) << k;
 
         var lo = try composeRec(alloc, slice[0..split], g_pows);
@@ -1407,7 +1416,7 @@ pub const Integer = struct {
             return acc;
         }
 
-        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len >> 1)));
+        const max_k: usize = (@bitSizeOf(usize) - 1) - @clz(self.coeffs.len >> 1);
         const g_pows = try alloc.alloc(Integer, max_k + 1);
         for (g_pows) |*gp| gp.* = initZero();
         defer {
