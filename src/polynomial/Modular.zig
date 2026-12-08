@@ -17,7 +17,7 @@ const ntt = @import("ntt.zig");
 const karatsuba_threshold: usize = 32;
 const ntt_threshold_1p: usize = 64;
 const ntt_threshold_3p: usize = 128;
-const newton_div_threshold: usize = 96;
+const newton_div_threshold: usize = 320;
 
 /// Dense univariate polynomial over `Z / mZ` (`chert.polynomial.Modular`).
 pub const Modular = struct {
@@ -516,6 +516,31 @@ pub const Modular = struct {
         dst[0] = lc_inv;
         if (n == 1) return;
 
+        // Fast delayed-u128 basecase for first min(n, 32) terms (eliminates 5 Newton steps!).
+        const base_n = @min(n, 32);
+        const lc_inv_p = mod.initPrecon(lc_inv);
+        const chunk: usize = blk_c: {
+            if (mod.m <= 1) break :blk_c 1024;
+            const m1: u128 = mod.m - 1;
+            const mp = m1 * m1;
+            break :blk_c @intCast(@min((std.math.maxInt(u128) - m1) / mp, @as(u128, 4096)));
+        };
+        for (1..base_n) |i| {
+            const lim = @min(i, f.len - 1);
+            var j: usize = 1;
+            var acc_mod: u64 = 0;
+            while (j <= lim) {
+                const end = @min(j + chunk, lim + 1);
+                var acc: u128 = acc_mod;
+                while (j < end) : (j += 1) {
+                    acc += @as(u128, f[j]) * @as(u128, dst[i - j]);
+                }
+                acc_mod = mod.reduceU128(acc);
+            }
+            dst[i] = mod.neg(if (lc_inv == 1) acc_mod else mod.mulPrecon(acc_mod, lc_inv_p));
+        }
+        if (n <= base_n) return;
+
         // Allocate reusable workspace (size nextPow2(n) for cyclic middle product).
         var max_m: usize = 2;
         while (max_m < n) max_m <<= 1;
@@ -524,7 +549,7 @@ pub const Modular = struct {
         const tmp2 = try alloc.alloc(u64, n);
         defer alloc.free(tmp2);
 
-        var k: usize = 1;
+        var k: usize = base_n;
         while (k < n) {
             const next_k = @min(2 * k, n);
             const flen = @min(f.len, next_k);
@@ -691,6 +716,107 @@ pub const Modular = struct {
         return self.scale(alloc, lc_inv);
     }
 
+    /// Delayed-`u128` basecase division (`O(q_len + d_deg)` modular reductions instead of `O(q_len * d_deg)`!).
+    /// Computes `q[0..q_len]` and `r[0..d_deg]` such that `a == q * b + r`.
+    fn divRemDelayedU128(
+        alloc: Allocator,
+        mod: Modulus,
+        a: []const u64,
+        b: []const u64,
+        lc_inv: u64,
+        q: []u64,
+        r: []u64,
+    ) Allocator.Error!void {
+        const d_deg = b.len - 1;
+        const q_len = a.len - d_deg;
+        const is_monic = (lc_inv == 1);
+        const lc_inv_p = if (is_monic) undefined else mod.initPrecon(lc_inv);
+        const chunk: usize = blk_c: {
+            if (mod.m <= 1) break :blk_c 1024;
+            const m1: u128 = mod.m - 1;
+            const mp = m1 * m1;
+            break :blk_c @intCast(@min((std.math.maxInt(u128) - m1) / mp, @as(u128, 4096)));
+        };
+
+        // Reverse `b[0..d_deg]` into `b_rev[t] = b[d_deg - 1 - t]` for sequential dot products!
+        var b_rev_stack: [384]u64 = undefined;
+        const b_rev: []u64 = if (d_deg <= 384) b_rev_stack[0..d_deg] else try alloc.alloc(u64, d_deg);
+        defer if (d_deg > 384) alloc.free(b_rev);
+        for (0..d_deg) |t| b_rev[t] = b[d_deg - 1 - t];
+
+        // Compute q top-down: q[i] = lc_inv * (a[i + d_deg] - sum_{t=0}^{cnt-1} q[i + 1 + t] * b_rev[t]).
+        var i: usize = q_len;
+        while (i > 0) {
+            i -= 1;
+            const cnt = @min(d_deg, q_len - 1 - i);
+            var sub_mod: u64 = 0;
+            if (cnt > 0) {
+                const qs = q[i + 1 .. i + 1 + cnt];
+                const bs = b_rev[0..cnt];
+                if (chunk >= cnt) {
+                    var acc0: u128 = 0;
+                    var acc1: u128 = 0;
+                    var acc2: u128 = 0;
+                    var acc3: u128 = 0;
+                    var t: usize = 0;
+                    while (t + 4 <= cnt) : (t += 4) {
+                        acc0 += @as(u128, qs[t]) * @as(u128, bs[t]);
+                        acc1 += @as(u128, qs[t + 1]) * @as(u128, bs[t + 1]);
+                        acc2 += @as(u128, qs[t + 2]) * @as(u128, bs[t + 2]);
+                        acc3 += @as(u128, qs[t + 3]) * @as(u128, bs[t + 3]);
+                    }
+                    var sum: u128 = acc0 + acc1 + acc2 + acc3;
+                    while (t < cnt) : (t += 1) sum += @as(u128, qs[t]) * @as(u128, bs[t]);
+                    sub_mod = mod.reduceU128(sum);
+                } else {
+                    var t: usize = 0;
+                    while (t < cnt) {
+                        const end = @min(t + chunk, cnt);
+                        var acc: u128 = sub_mod;
+                        while (t < end) : (t += 1) acc += @as(u128, qs[t]) * @as(u128, bs[t]);
+                        sub_mod = mod.reduceU128(acc);
+                    }
+                }
+            }
+            const diff = mod.sub(a[i + d_deg], sub_mod);
+            q[i] = if (is_monic) diff else mod.mulPrecon(diff, lc_inv_p);
+        }
+
+        // Compute remainder r[k] = a[k] - sum_{j=0}^{min(k, q_len-1)} q[j] * b[k - j]
+        // Note b[k - j] = b_rev[d_deg - 1 - k + j], which is ALSO sequential in j!
+        for (0..d_deg) |k| {
+            const cnt = @min(k + 1, q_len);
+            const qs = q[0..cnt];
+            const bs = b_rev[d_deg - 1 - k .. d_deg - 1 - k + cnt];
+            var sub_mod: u64 = 0;
+            if (chunk >= cnt) {
+                var acc0: u128 = 0;
+                var acc1: u128 = 0;
+                var acc2: u128 = 0;
+                var acc3: u128 = 0;
+                var j: usize = 0;
+                while (j + 4 <= cnt) : (j += 4) {
+                    acc0 += @as(u128, qs[j]) * @as(u128, bs[j]);
+                    acc1 += @as(u128, qs[j + 1]) * @as(u128, bs[j + 1]);
+                    acc2 += @as(u128, qs[j + 2]) * @as(u128, bs[j + 2]);
+                    acc3 += @as(u128, qs[j + 3]) * @as(u128, bs[j + 3]);
+                }
+                var sum: u128 = acc0 + acc1 + acc2 + acc3;
+                while (j < cnt) : (j += 1) sum += @as(u128, qs[j]) * @as(u128, bs[j]);
+                sub_mod = mod.reduceU128(sum);
+            } else {
+                var j: usize = 0;
+                while (j < cnt) {
+                    const end = @min(j + chunk, cnt);
+                    var acc: u128 = sub_mod;
+                    while (j < end) : (j += 1) acc += @as(u128, qs[j]) * @as(u128, bs[j]);
+                    sub_mod = mod.reduceU128(acc);
+                }
+            }
+            r[k] = mod.sub(a[k], sub_mod);
+        }
+    }
+
     pub fn divRem(self: *const Modular, alloc: Allocator, divisor: *const Modular) Error!DivRem {
         try self.checkMod(divisor.*);
         if (divisor.isZero()) return error.DivisionByZero;
@@ -707,12 +833,12 @@ pub const Modular = struct {
         }
 
         if (q_len < newton_div_threshold or d_deg < newton_div_threshold) {
-            var r_buf: ?[]u64 = try alloc.dupe(u64, self.coeffs);
-            errdefer if (r_buf) |rb| alloc.free(rb);
             var q_buf: ?[]u64 = try alloc.alloc(u64, q_len);
             errdefer if (q_buf) |qb| alloc.free(qb);
+            var r_buf: ?[]u64 = try alloc.alloc(u64, d_deg);
+            errdefer if (r_buf) |rb| alloc.free(rb);
 
-            _ = divRemBasecaseInPlace(self.mod, r_buf.?, self.coeffs.len, divisor.coeffs, lc_inv, q_buf.?);
+            try divRemDelayedU128(alloc, self.mod, self.coeffs, divisor.coeffs, lc_inv, q_buf.?, r_buf.?);
             var q = try fromOwnedNormalized(alloc, self.mod, q_buf.?);
             q_buf = null;
             errdefer q.deinit(alloc);

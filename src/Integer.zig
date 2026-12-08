@@ -637,7 +637,144 @@ pub const Integer = struct {
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self += a * b` (aliasing-safe, zero-allocation in-place when `!self.isSmall()`).
+    inline fn cmpLimbs(a: []const u64, b: []const u64) std.math.Order {
+        if (a.len != b.len) return std.math.order(a.len, b.len);
+        var i = a.len;
+        while (i > 0) {
+            i -= 1;
+            if (a[i] != b[i]) return std.math.order(a[i], b[i]);
+        }
+        return .eq;
+    }
+
+    /// Zero-allocation stack-buffered `self += (-1)^is_sub * (a * b)` for products & accumulators
+    /// up to 64 limbs (4096 bits), avoiding `lump.Int.addMul`'s per-call temporary allocation.
+    fn addSubMulFast(
+        self: *Integer,
+        allocator: Allocator,
+        a: *const Integer,
+        b: *const Integer,
+        comptime is_sub: bool,
+    ) Allocator.Error!bool {
+        var sa: [1]lump.Limb = undefined;
+        var sb: [1]lump.Limb = undefined;
+        var ss: [1]lump.Limb = undefined;
+        const ba = a.asBig(&sa);
+        const bb = b.asBig(&sb);
+        const bs = self.asBig(&ss);
+        const al = ba.limbs();
+        const bl = bb.limbs();
+        const sl = bs.limbs();
+        const max_limbs: usize = 64;
+        if (al.len + bl.len > max_limbs or sl.len > max_limbs) return false;
+
+        var prod_buf: [max_limbs]u64 = undefined;
+        var pn: usize = undefined;
+        if (bl.len == 1) {
+            const carry = lump.limbs.mulLimb(prod_buf[0..al.len], al, bl[0]);
+            if (carry != 0) {
+                prod_buf[al.len] = carry;
+                pn = al.len + 1;
+            } else {
+                pn = al.len;
+            }
+        } else if (al.len == 1) {
+            const carry = lump.limbs.mulLimb(prod_buf[0..bl.len], bl, al[0]);
+            if (carry != 0) {
+                prod_buf[bl.len] = carry;
+                pn = bl.len + 1;
+            } else {
+                pn = bl.len;
+            }
+        } else {
+            pn = al.len + bl.len;
+            if (al.len >= bl.len) {
+                _ = try lump.limbs.mul(allocator, prod_buf[0..pn], al, bl);
+            } else {
+                _ = try lump.limbs.mul(allocator, prod_buf[0..pn], bl, al);
+            }
+        }
+        while (pn > 0 and prod_buf[pn - 1] == 0) pn -= 1;
+        if (pn == 0) return true;
+
+        const pl = prod_buf[0..pn];
+        const prod_neg = (ba.isNegative() != bb.isNegative()) != is_sub;
+
+        var res_buf: [max_limbs + 1]u64 = undefined;
+        var rn: usize = 0;
+        var res_neg = false;
+
+        if (sl.len == 0) {
+            @memcpy(res_buf[0..pn], pl);
+            rn = pn;
+            res_neg = prod_neg;
+        } else if (bs.isNegative() == prod_neg) {
+            res_neg = prod_neg;
+            if (sl.len >= pn) {
+                const c = lump.limbs.add(res_buf[0..sl.len], sl, pl);
+                rn = sl.len;
+                if (c != 0) {
+                    res_buf[rn] = c;
+                    rn += 1;
+                }
+            } else {
+                const c = lump.limbs.add(res_buf[0..pn], pl, sl);
+                rn = pn;
+                if (c != 0) {
+                    res_buf[rn] = c;
+                    rn += 1;
+                }
+            }
+        } else {
+            switch (cmpLimbs(sl, pl)) {
+                .eq => {
+                    self.setSmallInPlace(allocator, 0);
+                    return true;
+                },
+                .gt => {
+                    _ = lump.limbs.sub(res_buf[0..sl.len], sl, pl);
+                    rn = sl.len;
+                    while (rn > 0 and res_buf[rn - 1] == 0) rn -= 1;
+                    res_neg = bs.isNegative();
+                },
+                .lt => {
+                    _ = lump.limbs.sub(res_buf[0..pn], pl, sl);
+                    rn = pn;
+                    while (rn > 0 and res_buf[rn - 1] == 0) rn -= 1;
+                    res_neg = prod_neg;
+                },
+            }
+        }
+
+        if (rn == 0) {
+            self.setSmallInPlace(allocator, 0);
+            return true;
+        }
+        if (rn == 1) {
+            const w = res_buf[0];
+            if (!res_neg and w <= @as(u64, @intCast(max_small))) {
+                self.setSmallInPlace(allocator, @intCast(w));
+                return true;
+            }
+            if (res_neg and w <= (@as(u64, 1) << 62)) {
+                const sv: i64 = if (w == (@as(u64, 1) << 62)) min_small else -@as(i64, @intCast(w));
+                self.setSmallInPlace(allocator, sv);
+                return true;
+            }
+        }
+
+        if (!self.isSmall()) {
+            try self.heapPtr().setLimbs(allocator, res_buf[0..rn], res_neg);
+            return true;
+        }
+        var tmp = lump.Int.zero;
+        defer tmp.deinit(allocator);
+        try tmp.setLimbs(allocator, res_buf[0..rn], res_neg);
+        try self.assignOwnedBig(allocator, &tmp);
+        return true;
+    }
+
+    /// `self += a * b` (aliasing-safe, zero-allocation stack-buffered up to 4096 bits when `!self.isSmall()`).
     pub fn addMul(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
         if (a.isZero() or b.isZero()) return;
         if (self.isZero()) return self.mul(allocator, a, b);
@@ -650,6 +787,7 @@ pub const Integer = struct {
             try self.setInt(allocator, acc);
             return;
         }
+        if (try self.addSubMulFast(allocator, a, b, false)) return;
         if (!self.isSmall()) {
             if (b.isSmall()) {
                 var s1: [1]lump.Limb = undefined;
@@ -697,7 +835,7 @@ pub const Integer = struct {
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self -= a * b` (aliasing-safe, zero-allocation in-place when `!self.isSmall()`).
+    /// `self -= a * b` (aliasing-safe, zero-allocation stack-buffered up to 4096 bits when `!self.isSmall()`).
     pub fn subMul(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
         if (a.isZero() or b.isZero()) return;
         if (self.isSmall() and a.isSmall() and b.isSmall()) {
@@ -709,6 +847,7 @@ pub const Integer = struct {
             try self.setInt(allocator, acc);
             return;
         }
+        if (try self.addSubMulFast(allocator, a, b, true)) return;
         if (!self.isSmall()) {
             if (b.isSmall()) {
                 var s1: [1]lump.Limb = undefined;

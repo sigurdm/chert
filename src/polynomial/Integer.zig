@@ -409,6 +409,32 @@ pub const Integer = struct {
         }
         const min_len = @min(a.len, b.len);
         const len_bits: usize = if (min_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, min_len - 1))));
+        if (all_small and max_a + max_b + len_bits <= 62) {
+            const out_len = a.len + b.len - 1;
+            var sa_stack: [128]i64 = undefined;
+            var sb_stack: [128]i64 = undefined;
+            const sa: []i64 = if (a.len <= 128) sa_stack[0..a.len] else try alloc.alloc(i64, a.len);
+            defer if (a.len > 128) alloc.free(sa);
+            const sb: []i64 = if (b.len <= 128) sb_stack[0..b.len] else try alloc.alloc(i64, b.len);
+            defer if (b.len > 128) alloc.free(sb);
+            for (a, 0..) |c, i| sa[i] = c.smallVal();
+            for (b, 0..) |c, j| sb[j] = c.smallVal();
+            for (0..out_len) |k| {
+                const i_lo: usize = if (k >= b.len) k - b.len + 1 else 0;
+                const i_hi: usize = @min(k + 1, a.len);
+                var acc0: i64 = 0;
+                var acc1: i64 = 0;
+                var i = i_lo;
+                while (i + 2 <= i_hi) : (i += 2) {
+                    acc0 += sa[i] * sb[k - i];
+                    acc1 += sa[i + 1] * sb[k - i - 1];
+                }
+                var acc: i64 = acc0 + acc1;
+                if (i < i_hi) acc += sa[i] * sb[k - i];
+                if (acc != 0) dst[k] = try IntegerCoeff.initI64(alloc, acc);
+            }
+            return;
+        }
         if (all_small and max_a + max_b + len_bits <= 125) {
             const out_len = a.len + b.len - 1;
             for (0..out_len) |k| {
@@ -756,6 +782,11 @@ pub const Integer = struct {
         const len_bits: usize = if (min_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, min_len - 1))));
         const max_abs_bits = max_a + max_b + len_bits;
         if (max_abs_bits > 94) return false;
+        // When product fits in inline i64 and length <= 96, direct i64 schoolbook beats 2-prime NTT!
+        if (max_abs_bits <= 62 and min_len <= 96) {
+            try mulSchoolbook(alloc, dst, a, b);
+            return true;
+        }
 
         const is_sq = (a.ptr == b.ptr and a.len == b.len);
         const raw = try alloc.alloc(i64, if (is_sq) a.len else a.len + b.len);
@@ -1214,8 +1245,8 @@ pub const Integer = struct {
         if (slice.len <= 16) {
             return taylorShiftHornerSlice(alloc, slice, c);
         }
-        // Largest power of 2 strictly less than slice.len
-        const k: u6 = @intCast(63 - @clz(@as(u64, slice.len - 1)));
+        // Balanced power-of-2 split <= slice.len / 2 (avoids computing (x+c)^64 for deg=64!).
+        const k: u6 = @intCast(63 - @clz(@as(u64, slice.len >> 1)));
         const split: usize = @as(usize, 1) << k;
 
         var lo = try taylorShiftRec(alloc, slice[0..split], c, shift_pows);
@@ -1236,7 +1267,7 @@ pub const Integer = struct {
         if (self.coeffs.len <= 16) {
             return taylorShiftHornerSlice(alloc, self.coeffs, c);
         }
-        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len - 1)));
+        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len >> 1)));
         const shift_pows = try alloc.alloc(Integer, max_k + 1);
         for (shift_pows) |*sp| sp.* = initZero();
         defer {
@@ -1332,7 +1363,7 @@ pub const Integer = struct {
             }
             return res;
         }
-        const k: u6 = @intCast(63 - @clz(@as(u64, len - 1)));
+        const k: u6 = @intCast(63 - @clz(@as(u64, len >> 1)));
         const split: usize = @as(usize, 1) << k;
 
         var lo = try composeRec(alloc, slice[0..split], g_pows);
@@ -1376,7 +1407,7 @@ pub const Integer = struct {
             return acc;
         }
 
-        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len - 1)));
+        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len >> 1)));
         const g_pows = try alloc.alloc(Integer, max_k + 1);
         for (g_pows) |*gp| gp.* = initZero();
         defer {
