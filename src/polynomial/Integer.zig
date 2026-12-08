@@ -15,9 +15,10 @@ const IntegerCoeff = @import("../Integer.zig").Integer;
 const Modulus = @import("../Modulus.zig").Modulus;
 const primes = @import("../primes.zig");
 const PolyMod = @import("Modular.zig").Modular;
+const ntt = @import("ntt.zig");
 
 const karatsuba_threshold: usize = 20;
-const kronecker_threshold: usize = 16;
+const kronecker_threshold: usize = 32;
 
 /// Dense univariate polynomial over `Z` (`chert.polynomial.Integer`).
 pub const Integer = struct {
@@ -383,6 +384,46 @@ pub const Integer = struct {
     }
 
     fn mulSchoolbook(alloc: Allocator, dst: []IntegerCoeff, a: []const IntegerCoeff, b: []const IntegerCoeff) Allocator.Error!void {
+        // Fast path: when all coefficients are inline small i63 and product sum fits in i128,
+        // accumulate directly in i128 without Integer tag checks or heap traffic!
+        var max_a: usize = 0;
+        var all_small = true;
+        for (a) |*c| {
+            if (!c.isSmall()) {
+                all_small = false;
+                break;
+            }
+            const bl = c.bitLen();
+            if (bl > max_a) max_a = bl;
+        }
+        var max_b: usize = 0;
+        if (all_small) {
+            for (b) |*c| {
+                if (!c.isSmall()) {
+                    all_small = false;
+                    break;
+                }
+                const bl = c.bitLen();
+                if (bl > max_b) max_b = bl;
+            }
+        }
+        const min_len = @min(a.len, b.len);
+        const len_bits: usize = if (min_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, min_len - 1))));
+        if (all_small and max_a + max_b + len_bits <= 125) {
+            const out_len = a.len + b.len - 1;
+            for (0..out_len) |k| {
+                const i_lo: usize = if (k >= b.len) k - b.len + 1 else 0;
+                const i_hi: usize = @min(k + 1, a.len);
+                var acc: i128 = 0;
+                var i = i_lo;
+                while (i < i_hi) : (i += 1) {
+                    acc += @as(i128, a[i].smallVal()) * @as(i128, b[k - i].smallVal());
+                }
+                if (acc != 0) try dst[k].setInt(alloc, acc);
+            }
+            return;
+        }
+
         for (a, 0..) |*ai, i| {
             if (ai.isZero()) continue;
             for (b, 0..) |*bj, j| {
@@ -694,12 +735,50 @@ pub const Integer = struct {
         }
     }
 
+    /// Try fast 1- or 2-prime 49-bit FMA SIMD NTT for small-coefficient integer polynomials.
+    fn tryMulNtt(alloc: Allocator, dst: []IntegerCoeff, a: []const IntegerCoeff, b: []const IntegerCoeff) Allocator.Error!bool {
+        const min_len = @min(a.len, b.len);
+        if (min_len < 48 or a.len + b.len - 1 > (@as(usize, 1) << 24)) return false;
+        var max_a: usize = 0;
+        for (a) |*c| {
+            if (!c.isSmall()) return false;
+            const bl = c.bitLen();
+            if (bl > max_a) max_a = bl;
+        }
+        if (max_a > 46) return false;
+        var max_b: usize = 0;
+        for (b) |*c| {
+            if (!c.isSmall()) return false;
+            const bl = c.bitLen();
+            if (bl > max_b) max_b = bl;
+        }
+        if (max_b > 46) return false;
+        const len_bits: usize = if (min_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, min_len - 1))));
+        const max_abs_bits = max_a + max_b + len_bits;
+        if (max_abs_bits > 94) return false;
+
+        const is_sq = (a.ptr == b.ptr and a.len == b.len);
+        const raw = try alloc.alloc(i64, if (is_sq) a.len else a.len + b.len);
+        defer alloc.free(raw);
+        const ia = raw[0..a.len];
+        for (a, 0..) |*c, i| ia[i] = c.smallVal();
+        const ib = if (is_sq) ia else blk: {
+            const s = raw[a.len..];
+            for (b, 0..) |*c, i| s[i] = c.smallVal();
+            break :blk s;
+        };
+        return ntt.mulSignedI64Ntt(alloc, dst, ia, ib, max_abs_bits);
+    }
+
     pub fn mul(self: *const Integer, alloc: Allocator, other: *const Integer) Allocator.Error!Integer {
         if (self.coeffs.len == 0 or other.coeffs.len == 0) return initZero();
         const out_len = self.coeffs.len + other.coeffs.len - 1;
         const buf = try alloc.alloc(IntegerCoeff, out_len);
         @memset(buf, .zero);
         errdefer freeSlice(alloc, buf);
+        if (try tryMulNtt(alloc, buf, self.coeffs, other.coeffs)) {
+            return fromOwnedNormalized(alloc, buf);
+        }
         if (self.coeffs.len >= kronecker_threshold and other.coeffs.len >= kronecker_threshold) {
             try mulKronecker(alloc, buf, self.coeffs, other.coeffs);
         } else {
@@ -711,14 +790,83 @@ pub const Integer = struct {
     /// Truncated product `(self * other) mod x^n`.
     pub fn mulLow(self: *const Integer, alloc: Allocator, other: *const Integer, n: usize) Allocator.Error!Integer {
         if (n == 0 or self.coeffs.len == 0 or other.coeffs.len == 0) return initZero();
-        var a = try self.truncate(alloc, n);
-        defer a.deinit(alloc);
-        var b = try other.truncate(alloc, n);
-        defer b.deinit(alloc);
-        if (a.isZero() or b.isZero()) return initZero();
-        var prod = try a.mul(alloc, &b);
-        defer prod.deinit(alloc);
-        return prod.truncate(alloc, n);
+        const a = self.coeffs[0..@min(self.coeffs.len, n)];
+        const b = other.coeffs[0..@min(other.coeffs.len, n)];
+        if (a.len == 0 or b.len == 0) return initZero();
+        const full_len = a.len + b.len - 1;
+        const out_len = @min(full_len, n);
+
+        // Direct low-n schoolbook for small n (avoids computing high terms and cloning operands!)
+        if (out_len < 48 or @min(a.len, b.len) < 20) {
+            const buf = try alloc.alloc(IntegerCoeff, out_len);
+            @memset(buf, .zero);
+            errdefer freeSlice(alloc, buf);
+
+            var max_a: usize = 0;
+            var all_small = true;
+            for (a) |*c| {
+                if (!c.isSmall()) {
+                    all_small = false;
+                    break;
+                }
+                const bl = c.bitLen();
+                if (bl > max_a) max_a = bl;
+            }
+            var max_b: usize = 0;
+            if (all_small) {
+                for (b) |*c| {
+                    if (!c.isSmall()) {
+                        all_small = false;
+                        break;
+                    }
+                    const bl = c.bitLen();
+                    if (bl > max_b) max_b = bl;
+                }
+            }
+            const min_len = @min(a.len, b.len);
+            const len_bits: usize = if (min_len <= 1) 0 else (64 - @as(usize, @clz(@as(u64, min_len - 1))));
+            if (all_small and max_a + max_b + len_bits <= 125) {
+                for (0..out_len) |k| {
+                    const i_lo: usize = if (k >= b.len) k - b.len + 1 else 0;
+                    const i_hi: usize = @min(k + 1, a.len);
+                    var acc: i128 = 0;
+                    var i = i_lo;
+                    while (i < i_hi) : (i += 1) {
+                        acc += @as(i128, a[i].smallVal()) * @as(i128, b[k - i].smallVal());
+                    }
+                    if (acc != 0) try buf[k].setInt(alloc, acc);
+                }
+            } else {
+                for (0..out_len) |k| {
+                    const i_lo: usize = if (k >= b.len) k - b.len + 1 else 0;
+                    const i_hi: usize = @min(k + 1, a.len);
+                    var i = i_lo;
+                    while (i < i_hi) : (i += 1) {
+                        if (!a[i].isZero() and !b[k - i].isZero()) {
+                            try buf[k].addMul(alloc, &a[i], &b[k - i]);
+                        }
+                    }
+                }
+            }
+            return fromOwnedNormalized(alloc, buf);
+        }
+
+        const full = try alloc.alloc(IntegerCoeff, full_len);
+        @memset(full, .zero);
+        errdefer freeSlice(alloc, full);
+        if (!(try tryMulNtt(alloc, full, a, b))) {
+            if (a.len >= kronecker_threshold and b.len >= kronecker_threshold) {
+                try mulKronecker(alloc, full, a, b);
+            } else {
+                try mulSlice(alloc, full, a, b);
+            }
+        }
+        // Free high terms >= out_len
+        for (out_len..full_len) |i| {
+            full[i].deinit(alloc);
+            full[i] = .zero;
+        }
+        return fromOwnedNormalized(alloc, full);
     }
 
     pub fn pow(self: *const Integer, alloc: Allocator, exp: u64) Allocator.Error!Integer {
@@ -776,6 +924,135 @@ pub const Integer = struct {
         return .{ .content = c, .prim = prim };
     }
 
+    /// Fast modular CRT exact division over `Z[x]` with exact product verification.
+    fn divExactModular(self: *const Integer, alloc: Allocator, divisor: *const Integer) Error!Integer {
+        const d_deg = divisor.coeffs.len - 1;
+        const q_len = self.coeffs.len - d_deg;
+        const lc_d = divisor.leadingCoeff();
+
+        // Fast O(1) necessary divisibility checks on leading & trailing coefficients.
+        {
+            var tmp_q = IntegerCoeff.zero;
+            defer tmp_q.deinit(alloc);
+            try tmp_q.divExactChecked(alloc, self.leadingCoeff(), lc_d);
+            if (!divisor.coeffs[0].isZero()) {
+                try tmp_q.divExactChecked(alloc, &self.coeffs[0], &divisor.coeffs[0]);
+            }
+        }
+
+        // Upper bound on |q_i| via Mignotte bound: <= 2^(q_len) * ||self||_2.
+        var max_a_bits: usize = 0;
+        for (self.coeffs) |*c| {
+            const bl = c.bitLen();
+            if (bl > max_a_bits) max_a_bits = bl;
+        }
+        const bound_bits: usize = q_len + max_a_bits + 32;
+
+        var m_acc = IntegerCoeff.zero;
+        defer m_acc.deinit(alloc);
+        var q_acc = try alloc.alloc(IntegerCoeff, q_len);
+        @memset(q_acc, .zero);
+        defer freeSlice(alloc, q_acc);
+
+        var p_iter = primes.CrtPrimeIter{};
+        var primes_used: usize = 0;
+
+        while (true) {
+            const p = p_iter.next();
+            const p_mod = Modulus.init(p) catch unreachable;
+            if (p_mod.fromInteger(lc_d) == 0) continue;
+
+            var am = try self.toModular(alloc, p_mod);
+            defer am.deinit(alloc);
+            var bm = try divisor.toModular(alloc, p_mod);
+            defer bm.deinit(alloc);
+
+            var qm = am.divExact(alloc, &bm) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NonExactDivision => return error.NonExactDivision,
+                else => unreachable,
+            };
+            defer qm.deinit(alloc);
+
+            primes_used += 1;
+            var changed = false;
+            if (primes_used == 1) {
+                for (0..q_len) |i| {
+                    try q_acc[i].setU64(alloc, qm.coeff(i));
+                }
+                try m_acc.setU64(alloc, p);
+                changed = true;
+            } else {
+                const m_mod_p = p_mod.fromInteger(&m_acc);
+                const m_inv = p_mod.inv(m_mod_p) catch unreachable;
+                const m_inv_p = p_mod.initPrecon(m_inv);
+                var u_int = IntegerCoeff.zero;
+                defer u_int.deinit(alloc);
+                for (0..q_len) |i| {
+                    const qi_mod_p = p_mod.fromInteger(&q_acc[i]);
+                    const diff = p_mod.sub(qm.coeff(i), qi_mod_p);
+                    const u = p_mod.mulPrecon(diff, m_inv_p);
+                    if (u != 0) {
+                        changed = true;
+                        try u_int.setU64(alloc, u);
+                        try q_acc[i].addMul(alloc, &u_int, &m_acc);
+                    }
+                }
+                var p_int = IntegerCoeff.zero;
+                defer p_int.deinit(alloc);
+                try p_int.setU64(alloc, p);
+                try m_acc.mul(alloc, &m_acc, &p_int);
+            }
+
+            // Decide whether to build symmetric candidate and verify q * divisor == self.
+            const reached_bound = m_acc.bitLen() > bound_bits;
+            var try_verify = reached_bound or !changed;
+            if (!try_verify and primes_used == 1) {
+                // Fast check: if all symmetric coeffs mod p have |c| < p/8, likely already complete!
+                const p_lim = p >> 3;
+                var all_tiny = true;
+                for (0..q_len) |i| {
+                    const v = qm.coeff(i);
+                    const mag = if (v > (p >> 1)) p - v else v;
+                    if (mag > p_lim) {
+                        all_tiny = false;
+                        break;
+                    }
+                }
+                if (all_tiny) try_verify = true;
+            }
+
+            if (try_verify) {
+                const cand_buf = try alloc.alloc(IntegerCoeff, q_len);
+                @memset(cand_buf, .zero);
+                errdefer freeSlice(alloc, cand_buf);
+                if (primes_used == 1) {
+                    const half_p = p >> 1;
+                    for (0..q_len) |i| {
+                        const v = qm.coeff(i);
+                        const signed: i64 = if (v > half_p) -@as(i64, @intCast(p - v)) else @intCast(v);
+                        try cand_buf[i].setI64(alloc, signed);
+                    }
+                } else {
+                    var half_m = IntegerCoeff.zero;
+                    defer half_m.deinit(alloc);
+                    try half_m.shiftRightTrunc(alloc, &m_acc, 1);
+                    for (0..q_len) |i| {
+                        cand_buf[i] = try symModCoeff(alloc, &q_acc[i], &m_acc, &half_m);
+                    }
+                }
+                var cand = try fromOwnedNormalized(alloc, cand_buf);
+                errdefer cand.deinit(alloc);
+
+                var prod = try cand.mul(alloc, divisor);
+                defer prod.deinit(alloc);
+                if (prod.eql(self.*)) return cand;
+                cand.deinit(alloc);
+                if (reached_bound) return error.NonExactDivision;
+            }
+        }
+    }
+
     /// Checked exact polynomial division over `Z[x]`.
     pub fn divExact(self: *const Integer, alloc: Allocator, divisor: *const Integer) Error!Integer {
         if (divisor.isZero()) return error.DivisionByZero;
@@ -783,7 +1060,11 @@ pub const Integer = struct {
         if (self.coeffs.len < divisor.coeffs.len) return error.NonExactDivision;
 
         const d_deg = divisor.coeffs.len - 1;
+        if (d_deg == 0) return self.divExactScalar(alloc, divisor.leadingCoeff());
         const q_len = self.coeffs.len - d_deg;
+        if (q_len >= 24 and d_deg >= 24) {
+            return self.divExactModular(alloc, divisor);
+        }
         const lc_d = divisor.leadingCoeff();
 
         const r_buf = try alloc.alloc(IntegerCoeff, self.coeffs.len);
@@ -905,20 +1186,69 @@ pub const Integer = struct {
         return fromOwnedNormalized(alloc, buf);
     }
 
-    /// Exact Taylor shift `self(x + c)`.
-    pub fn taylorShift(self: *const Integer, alloc: Allocator, c: *const IntegerCoeff) Allocator.Error!Integer {
-        if (self.coeffs.len <= 1 or c.isZero()) return self.clone(alloc);
-        var res = try self.clone(alloc);
-        errdefer res.deinit(alloc);
-        const d = res.coeffs.len - 1;
+    /// Basecase Horner Taylor shift on slice `slice[0..len]` -> `P(x + c)`.
+    fn taylorShiftHornerSlice(alloc: Allocator, slice: []const IntegerCoeff, c: *const IntegerCoeff) Allocator.Error!Integer {
+        if (slice.len == 0) return initZero();
+        const buf = try alloc.alloc(IntegerCoeff, slice.len);
+        @memset(buf, .zero);
+        errdefer freeSlice(alloc, buf);
+        for (slice, 0..) |*v, i| buf[i] = try v.clone(alloc);
+        const d = slice.len - 1;
         for (0..d) |i| {
             var j: usize = d;
             while (j > i) {
                 j -= 1;
-                try res.coeffs[j].addMul(alloc, c, &res.coeffs[j + 1]);
+                try buf[j].addMul(alloc, c, &buf[j + 1]);
             }
         }
+        return fromOwnedNormalized(alloc, buf);
+    }
+
+    /// Divide-and-conquer Taylor shift `P(x + c)` using precomputed powers `(x + c)^(2^k)`.
+    fn taylorShiftRec(
+        alloc: Allocator,
+        slice: []const IntegerCoeff,
+        c: *const IntegerCoeff,
+        shift_pows: []const Integer,
+    ) Allocator.Error!Integer {
+        if (slice.len <= 16) {
+            return taylorShiftHornerSlice(alloc, slice, c);
+        }
+        // Largest power of 2 strictly less than slice.len
+        const k: u6 = @intCast(63 - @clz(@as(u64, slice.len - 1)));
+        const split: usize = @as(usize, 1) << k;
+
+        var lo = try taylorShiftRec(alloc, slice[0..split], c, shift_pows);
+        errdefer lo.deinit(alloc);
+        var hi = try taylorShiftRec(alloc, slice[split..], c, shift_pows);
+        defer hi.deinit(alloc);
+
+        var hi_shifted = try hi.mul(alloc, &shift_pows[k]);
+        defer hi_shifted.deinit(alloc);
+        const res = try lo.add(alloc, &hi_shifted);
+        lo.deinit(alloc);
         return res;
+    }
+
+    /// Exact Taylor shift `self(x + c)`.
+    pub fn taylorShift(self: *const Integer, alloc: Allocator, c: *const IntegerCoeff) Allocator.Error!Integer {
+        if (self.coeffs.len <= 1 or c.isZero()) return self.clone(alloc);
+        if (self.coeffs.len <= 16) {
+            return taylorShiftHornerSlice(alloc, self.coeffs, c);
+        }
+        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len - 1)));
+        const shift_pows = try alloc.alloc(Integer, max_k + 1);
+        for (shift_pows) |*sp| sp.* = initZero();
+        defer {
+            for (shift_pows) |*sp| sp.deinit(alloc);
+            alloc.free(shift_pows);
+        }
+        // shift_pows[0] = x + c
+        shift_pows[0] = try fromSlice(alloc, &.{ c.*, IntegerCoeff.one });
+        for (1..max_k + 1) |k| {
+            shift_pows[k] = try shift_pows[k - 1].mul(alloc, &shift_pows[k - 1]);
+        }
+        return taylorShiftRec(alloc, self.coeffs, c, shift_pows);
     }
 
     /// Evaluate `self(x)` in IEEE-754 `f64` via Horner's method.
@@ -985,25 +1315,79 @@ pub const Integer = struct {
         return acc;
     }
 
+    fn composeRec(alloc: Allocator, slice: []const IntegerCoeff, g_pows: []const Integer) Allocator.Error!Integer {
+        var len = slice.len;
+        while (len > 0 and slice[len - 1].isZero()) len -= 1;
+        if (len == 0) return initZero();
+        if (len == 1) return fromConstant(alloc, &slice[0]);
+        if (len == 2) {
+            var res = try g_pows[0].scale(alloc, &slice[1]);
+            errdefer res.deinit(alloc);
+            if (!slice[0].isZero()) {
+                var c0 = try fromConstant(alloc, &slice[0]);
+                defer c0.deinit(alloc);
+                const next = try res.add(alloc, &c0);
+                res.deinit(alloc);
+                res = next;
+            }
+            return res;
+        }
+        const k: u6 = @intCast(63 - @clz(@as(u64, len - 1)));
+        const split: usize = @as(usize, 1) << k;
+
+        var lo = try composeRec(alloc, slice[0..split], g_pows);
+        errdefer lo.deinit(alloc);
+        var hi = try composeRec(alloc, slice[split..len], g_pows);
+        defer hi.deinit(alloc);
+        if (hi.isZero()) return lo;
+        var hi_g = try hi.mul(alloc, &g_pows[k]);
+        defer hi_g.deinit(alloc);
+        const res = try lo.add(alloc, &hi_g);
+        lo.deinit(alloc);
+        return res;
+    }
+
     pub fn compose(self: *const Integer, alloc: Allocator, g: *const Integer) Allocator.Error!Integer {
         if (self.coeffs.len == 0) return initZero();
-        var acc = try fromConstant(alloc, &self.coeffs[self.coeffs.len - 1]);
-        errdefer acc.deinit(alloc);
-        var i: usize = self.coeffs.len - 1;
-        while (i > 0) {
-            i -= 1;
-            const prod = try acc.mul(alloc, g);
-            acc.deinit(alloc);
-            acc = prod;
-            if (!self.coeffs[i].isZero()) {
-                var c = try fromConstant(alloc, &self.coeffs[i]);
-                defer c.deinit(alloc);
-                const next = try acc.add(alloc, &c);
-                acc.deinit(alloc);
-                acc = next;
-            }
+        if (self.coeffs.len == 1) return fromConstant(alloc, &self.coeffs[0]);
+        if (g.isZero()) return fromConstant(alloc, &self.coeffs[0]);
+        if (g.coeffs.len == 1) {
+            var val = try self.eval(alloc, &g.coeffs[0]);
+            defer val.deinit(alloc);
+            return fromConstant(alloc, &val);
         }
-        return acc;
+        if (self.coeffs.len <= 4) {
+            var acc = try fromConstant(alloc, &self.coeffs[self.coeffs.len - 1]);
+            errdefer acc.deinit(alloc);
+            var i: usize = self.coeffs.len - 1;
+            while (i > 0) {
+                i -= 1;
+                const prod = try acc.mul(alloc, g);
+                acc.deinit(alloc);
+                acc = prod;
+                if (!self.coeffs[i].isZero()) {
+                    var c = try fromConstant(alloc, &self.coeffs[i]);
+                    defer c.deinit(alloc);
+                    const next = try acc.add(alloc, &c);
+                    acc.deinit(alloc);
+                    acc = next;
+                }
+            }
+            return acc;
+        }
+
+        const max_k: usize = @intCast(63 - @clz(@as(u64, self.coeffs.len - 1)));
+        const g_pows = try alloc.alloc(Integer, max_k + 1);
+        for (g_pows) |*gp| gp.* = initZero();
+        defer {
+            for (g_pows) |*gp| gp.deinit(alloc);
+            alloc.free(g_pows);
+        }
+        g_pows[0] = try g.clone(alloc);
+        for (1..max_k + 1) |k| {
+            g_pows[k] = try g_pows[k - 1].mul(alloc, &g_pows[k - 1]);
+        }
+        return composeRec(alloc, self.coeffs, g_pows);
     }
 
     /// Reduce `self` modulo `mod` into a `chert.polynomial.Modular`.
@@ -1069,16 +1453,16 @@ pub const Integer = struct {
         defer prev_sym.deinit(alloc);
 
         var best_deg: usize = std.math.maxInt(usize);
-        var p: u64 = (@as(u64, 1) << 62) - 57;
+        var p_iter = primes.CrtPrimeIter{};
 
         while (true) {
-            // Find next large prime not dividing lc(pa), lc(pb), or c_lc.
+            // Get next 60-bit prime not dividing lc(pa), lc(pb), or c_lc.
+            const p = p_iter.next();
             const p_mod = Modulus.init(p) catch unreachable;
             if (p_mod.fromInteger(pa.prim.leadingCoeff()) == 0 or
                 p_mod.fromInteger(pb.prim.leadingCoeff()) == 0 or
                 p_mod.fromInteger(&c_lc) == 0)
             {
-                p = primes.prevPrimeU64(p).?;
                 continue;
             }
 
@@ -1098,7 +1482,6 @@ pub const Integer = struct {
                 return fromConstant(alloc, &cg);
             }
             if (gdeg > best_deg) {
-                p = primes.prevPrimeU64(p).?;
                 continue;
             }
 
@@ -1106,7 +1489,8 @@ pub const Integer = struct {
             var hm = try gm.scale(alloc, c_mod_p);
             defer hm.deinit(alloc);
 
-            if (gdeg < best_deg) {
+            const is_single_prime = (gdeg < best_deg);
+            if (is_single_prime) {
                 // Previous primes were unlucky; reset CRT accumulator.
                 if (h_coeffs.len > 0) {
                     freeSlice(alloc, h_coeffs);
@@ -1124,32 +1508,42 @@ pub const Integer = struct {
                 // CRT update: combine h_coeffs (mod m_acc) with hm (mod p).
                 const m_mod_p = p_mod.fromInteger(&m_acc);
                 const m_inv = p_mod.inv(m_mod_p) catch unreachable;
+                const m_inv_p = p_mod.initPrecon(m_inv);
+                var u_int = IntegerCoeff.zero;
+                defer u_int.deinit(alloc);
                 for (0..best_deg + 1) |i| {
                     const hi_mod_p = p_mod.fromInteger(&h_coeffs[i]);
                     const diff = p_mod.sub(hm.coeff(i), hi_mod_p);
-                    const u = p_mod.mul(diff, m_inv);
+                    const u = p_mod.mulPrecon(diff, m_inv_p);
                     if (u != 0) {
-                        var u_int = try IntegerCoeff.initU64(alloc, u);
-                        defer u_int.deinit(alloc);
+                        try u_int.setU64(alloc, u);
                         try h_coeffs[i].addMul(alloc, &u_int, &m_acc);
                     }
                 }
-                var p_int = try IntegerCoeff.initU64(alloc, p);
+                var p_int = IntegerCoeff.zero;
                 defer p_int.deinit(alloc);
+                try p_int.setU64(alloc, p);
                 try m_acc.mul(alloc, &m_acc, &p_int);
             }
-
-            // Build symmetric remainder mod m_acc and test stabilization + exact divisibility.
-            var half_m = IntegerCoeff.zero;
-            defer half_m.deinit(alloc);
-            try half_m.shiftRightTrunc(alloc, &m_acc, 1);
 
             var cur_sym = blk: {
                 var sym_buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, best_deg + 1);
                 @memset(sym_buf.?, .zero);
                 errdefer if (sym_buf) |sb| freeSlice(alloc, sb);
-                for (0..best_deg + 1) |i| {
-                    sym_buf.?[i] = try symModCoeff(alloc, &h_coeffs[i], &m_acc, &half_m);
+                if (is_single_prime) {
+                    const half_p = p >> 1;
+                    for (0..best_deg + 1) |i| {
+                        const v = hm.coeff(i);
+                        const signed: i64 = if (v > half_p) -@as(i64, @intCast(p - v)) else @intCast(v);
+                        try sym_buf.?[i].setI64(alloc, signed);
+                    }
+                } else {
+                    var half_m = IntegerCoeff.zero;
+                    defer half_m.deinit(alloc);
+                    try half_m.shiftRightTrunc(alloc, &m_acc, 1);
+                    for (0..best_deg + 1) |i| {
+                        sym_buf.?[i] = try symModCoeff(alloc, &h_coeffs[i], &m_acc, &half_m);
+                    }
                 }
                 const norm = try fromOwnedNormalized(alloc, sym_buf.?);
                 sym_buf = null;
@@ -1162,7 +1556,7 @@ pub const Integer = struct {
             prev_sym = try cur_sym.clone(alloc);
 
             // Trial divide on stabilization (or immediately on first prime if small).
-            if (stabilized or m_acc.bitLen() >= 60) {
+            if (stabilized or is_single_prime) {
                 var cand_pp = try cur_sym.primitivePart(alloc);
                 defer cand_pp.deinit(alloc);
                 if (!cand_pp.prim.isZero()) {
@@ -1185,8 +1579,6 @@ pub const Integer = struct {
                     }
                 }
             }
-
-            p = primes.prevPrimeU64(p).?;
         }
     }
 
@@ -1249,12 +1641,12 @@ pub const Integer = struct {
 
         const lc_a = self.leadingCoeff();
         const lc_b = other.leadingCoeff();
-        var p_val: u64 = primes.prevPrimeU64((@as(u64, 1) << 62) - 1).?;
+        var p_iter = primes.CrtPrimeIter{};
 
         while (m_acc.bitLen() <= needed_bits) {
+            const p_val = p_iter.next();
             const mod = Modulus.init(p_val) catch unreachable;
             if (mod.fromInteger(lc_a) == 0 or mod.fromInteger(lc_b) == 0) {
-                p_val = primes.prevPrimeU64(p_val - 1).?;
                 continue;
             }
             var ap = try self.toModular(alloc, mod);
@@ -1282,7 +1674,6 @@ pub const Integer = struct {
                 try t_int.setU64(alloc, p_val);
                 try m_acc.mul(alloc, &m_acc, &t_int);
             }
-            p_val = primes.prevPrimeU64(p_val - 1).?;
         }
 
         var half_m = IntegerCoeff.zero;

@@ -10,6 +10,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const IntegerCoeff = @import("../Integer.zig").Integer;
 const RationalCoeff = @import("../Rational.zig").Rational;
+const Modulus = @import("../Modulus.zig").Modulus;
+const primes = @import("../primes.zig");
+const PolyMod = @import("Modular.zig").Modular;
 const PolyInt = @import("Integer.zig").Integer;
 
 /// Dense univariate polynomial over `Q` (`chert.polynomial.Rational`).
@@ -110,27 +113,29 @@ pub const Rational = struct {
         }
         if (self.den.isOne()) return;
 
-        var c = try self.num.content(alloc);
-        defer c.deinit(alloc);
-        var g = IntegerCoeff.zero;
+        // Start from `den` and scan `num` high-to-low so `g` collapses to 1 in 1-2 GCDs!
+        var g = try self.den.clone(alloc);
         defer g.deinit(alloc);
-        try g.gcd(alloc, &c, &self.den);
+        var idx: usize = self.num.coeffs.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.num.coeffs[idx].isZero()) continue;
+            try g.gcd(alloc, &g, &self.num.coeffs[idx]);
+            if (g.isOne()) return;
+        }
         if (!g.isOne()) {
-            var new_num = self.num.divExactScalar(alloc, &g) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => unreachable,
-            };
-            errdefer new_num.deinit(alloc);
-            var new_den = IntegerCoeff.zero;
-            errdefer new_den.deinit(alloc);
-            new_den.divExact(alloc, &self.den, &g) catch |err| switch (err) {
+            for (self.num.coeffs) |*c| {
+                if (!c.isZero()) {
+                    c.divExact(alloc, c, &g) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => unreachable,
+                    };
+                }
+            }
+            self.den.divExact(alloc, &self.den, &g) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.DivisionByZero => unreachable,
             };
-            self.num.deinit(alloc);
-            self.den.deinit(alloc);
-            self.num = new_num;
-            self.den = new_den;
         }
     }
 
@@ -401,44 +406,315 @@ pub const Rational = struct {
     // Division, GCD, XGCD, Resultant, Calculus, Composition, Factorization
     // -------------------------------------------------------------------------
 
+    /// Wang's rational reconstruction: recover `n/d` with `d > 0`, `gcd(|n|, d) == 1`,
+    /// `n ≡ u * d (mod m)`, `|n| <= bound`, `d <= bound` (`2 * bound^2 < m`).
+    fn wangReconstruct(
+        alloc: Allocator,
+        u: *const IntegerCoeff,
+        m: *const IntegerCoeff,
+        bound: *const IntegerCoeff,
+    ) Allocator.Error!?struct { num: IntegerCoeff, den: IntegerCoeff } {
+        if (u.isZero()) return .{ .num = .zero, .den = .one };
+        var r0 = try m.clone(alloc);
+        defer r0.deinit(alloc);
+        var r1 = try u.clone(alloc);
+        defer r1.deinit(alloc);
+        var t0 = IntegerCoeff.zero;
+        defer t0.deinit(alloc);
+        var t1 = IntegerCoeff.one;
+        defer t1.deinit(alloc);
+        var q = IntegerCoeff.zero;
+        defer q.deinit(alloc);
+        var r_next = IntegerCoeff.zero;
+        defer r_next.deinit(alloc);
+        var t_next = IntegerCoeff.zero;
+        defer t_next.deinit(alloc);
+
+        while (r1.order(bound) == .gt) {
+            q.divRemTrunc(alloc, &r_next, &r0, &r1) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => return null,
+            };
+            try t_next.set(alloc, &t0);
+            try t_next.subMul(alloc, &q, &t1);
+            IntegerCoeff.swap(&r0, &r1);
+            IntegerCoeff.swap(&r1, &r_next);
+            IntegerCoeff.swap(&t0, &t1);
+            IntegerCoeff.swap(&t1, &t_next);
+        }
+        if (t1.isZero()) return null;
+        var num_out = try r1.clone(alloc);
+        errdefer num_out.deinit(alloc);
+        var den_out = try t1.clone(alloc);
+        errdefer den_out.deinit(alloc);
+        if (den_out.isNegative()) {
+            try num_out.negate(alloc);
+            try den_out.negate(alloc);
+        }
+        if (den_out.order(bound) == .gt) {
+            num_out.deinit(alloc);
+            den_out.deinit(alloc);
+            return null;
+        }
+        var g = IntegerCoeff.zero;
+        defer g.deinit(alloc);
+        try g.gcd(alloc, &num_out, &den_out);
+        if (!g.isOne()) {
+            num_out.deinit(alloc);
+            den_out.deinit(alloc);
+            return null;
+        }
+        return .{ .num = num_out, .den = den_out };
+    }
+
+    /// Reconstruct a slice of residues `vals[0..len]` modulo `m` with a shared common denominator `den_out`
+    /// using common-denominator Wang rational reconstruction (typically 1 Wang call for the whole slice!).
+    fn reconstructSliceCommonDen(
+        alloc: Allocator,
+        vals: []const IntegerCoeff,
+        m: *const IntegerCoeff,
+        out_nums: []IntegerCoeff,
+        den_out: *IntegerCoeff,
+    ) Allocator.Error!bool {
+        var bound = IntegerCoeff.one;
+        defer bound.deinit(alloc);
+        const half_bits = if (m.bitLen() > 2) (m.bitLen() - 2) / 2 else 0;
+        if (half_bits == 0) return false;
+        try bound.shiftLeft(alloc, &bound, half_bits);
+
+        var half_m = IntegerCoeff.zero;
+        defer half_m.deinit(alloc);
+        try half_m.shiftRightTrunc(alloc, m, 1);
+
+        var d_acc = IntegerCoeff.one;
+        defer d_acc.deinit(alloc);
+        var scaled = IntegerCoeff.zero;
+        defer scaled.deinit(alloc);
+        var sym = IntegerCoeff.zero;
+        defer sym.deinit(alloc);
+
+        for (vals, 0..) |*v, i| {
+            if (v.isZero()) {
+                try out_nums[i].setI64(alloc, 0);
+                continue;
+            }
+            // scaled = (v * d_acc) mod m
+            if (d_acc.isOne()) {
+                try scaled.set(alloc, v);
+            } else {
+                try scaled.mul(alloc, v, &d_acc);
+                scaled.remFloor(alloc, &scaled, m) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
+            }
+            // Fast check: is symmetric residue already small (<= bound)?
+            try sym.set(alloc, &scaled);
+            if (sym.order(&half_m) == .gt) {
+                try sym.sub(alloc, &sym, m);
+            }
+            var sym_abs = IntegerCoeff.zero;
+            defer sym_abs.deinit(alloc);
+            try sym_abs.abs(alloc, &sym);
+            if (sym_abs.order(&bound) != .gt) {
+                try out_nums[i].set(alloc, &sym);
+                continue;
+            }
+            const rec_opt = try wangReconstruct(alloc, &scaled, m, &bound);
+            var rec = rec_opt orelse return false;
+            defer {
+                rec.num.deinit(alloc);
+                rec.den.deinit(alloc);
+            }
+            if (!rec.den.isOne()) {
+                try d_acc.mul(alloc, &d_acc, &rec.den);
+                if (d_acc.order(&bound) == .gt) return false;
+                for (0..i) |prev| {
+                    if (!out_nums[prev].isZero()) {
+                        try out_nums[prev].mul(alloc, &out_nums[prev], &rec.den);
+                    }
+                }
+            }
+            try out_nums[i].set(alloc, &rec.num);
+        }
+        try den_out.set(alloc, &d_acc);
+        return true;
+    }
+
+    fn freeIntSlice(alloc: Allocator, s: []IntegerCoeff) void {
+        for (s) |*c| c.deinit(alloc);
+        alloc.free(s);
+    }
+
+    fn polyIntFromOwned(alloc: Allocator, buf: []IntegerCoeff) Allocator.Error!PolyInt {
+        var len = buf.len;
+        while (len > 0 and buf[len - 1].isZero()) {
+            len -= 1;
+            buf[len].deinit(alloc);
+        }
+        if (len == 0) {
+            alloc.free(buf);
+            return PolyInt.initZero();
+        }
+        if (len == buf.len) return .{ .coeffs = buf };
+        const shrunk = alloc.realloc(buf, len) catch {
+            const copy = try alloc.alloc(IntegerCoeff, len);
+            for (0..len) |i| {
+                copy[i] = buf[i];
+                buf[i] = .zero;
+            }
+            alloc.free(buf);
+            return .{ .coeffs = copy };
+        };
+        return .{ .coeffs = shrunk };
+    }
+
+    /// Pure-integer polynomial division over `Q[x]`: computes `q, r` for `A / B`
+    /// where `A = self.num`, `B = divisor.num`, maintaining a minimal shared integer scale factor.
+    fn divRemIntegerScaled(
+        alloc: Allocator,
+        a_num: *const PolyInt,
+        a_den: *const IntegerCoeff,
+        b_num: *const PolyInt,
+        b_den: *const IntegerCoeff,
+    ) Allocator.Error!DivRem {
+        const d_deg = b_num.coeffs.len - 1;
+        const q_len = a_num.coeffs.len - d_deg;
+        const lc_b = b_num.leadingCoeff();
+
+        var r_buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, a_num.coeffs.len);
+        @memset(r_buf.?, .zero);
+        errdefer if (r_buf) |rb| freeIntSlice(alloc, rb);
+        for (a_num.coeffs, 0..) |*c, i| r_buf.?[i] = try c.clone(alloc);
+
+        var q_buf: ?[]IntegerCoeff = try alloc.alloc(IntegerCoeff, q_len);
+        @memset(q_buf.?, .zero);
+        errdefer if (q_buf) |qb| freeIntSlice(alloc, qb);
+
+        var scale_acc = IntegerCoeff.one;
+        defer scale_acc.deinit(alloc);
+        var g_tmp = IntegerCoeff.zero;
+        defer g_tmp.deinit(alloc);
+        var mult = IntegerCoeff.zero;
+        defer mult.deinit(alloc);
+        var lead_red = IntegerCoeff.zero;
+        defer lead_red.deinit(alloc);
+
+        const lc_is_unit = lc_b.isOne() or (lc_b.isSmall() and lc_b.smallVal() == -1);
+        const lc_neg_one = !lc_b.isOne() and lc_is_unit;
+
+        var i: usize = q_len;
+        while (i > 0) {
+            i -= 1;
+            const lead = &r_buf.?[i + d_deg];
+            if (lead.isZero()) continue;
+
+            if (lc_is_unit) {
+                try q_buf.?[i].set(alloc, lead);
+                if (lc_neg_one) try q_buf.?[i].negate(alloc);
+            } else {
+                // Divide out g = gcd(lead, lc_b); scale everything by mult = lc_b / g only if needed!
+                try g_tmp.gcd(alloc, lead, lc_b);
+                mult.divExact(alloc, lc_b, &g_tmp) catch unreachable;
+                lead_red.divExact(alloc, lead, &g_tmp) catch unreachable;
+                if (mult.isNegative()) {
+                    try mult.negate(alloc);
+                    try lead_red.negate(alloc);
+                }
+                if (!mult.isOne()) {
+                    try scale_acc.mul(alloc, &scale_acc, &mult);
+                    for (i + 1..q_len) |k| {
+                        if (!q_buf.?[k].isZero()) try q_buf.?[k].mul(alloc, &q_buf.?[k], &mult);
+                    }
+                    for (0..i + d_deg) |k| {
+                        if (!r_buf.?[k].isZero()) try r_buf.?[k].mul(alloc, &r_buf.?[k], &mult);
+                    }
+                }
+                try q_buf.?[i].set(alloc, &lead_red);
+            }
+
+            r_buf.?[i + d_deg].deinit(alloc);
+            r_buf.?[i + d_deg] = .zero;
+            for (0..d_deg) |j| {
+                if (b_num.coeffs[j].isZero()) continue;
+                try r_buf.?[i + j].subMul(alloc, &q_buf.?[i], &b_num.coeffs[j]);
+            }
+        }
+
+        // Now scale_acc * A = q_int * B + r_int.
+        // Thus (A / a_den) = ((q_int * b_den) / (a_den * scale_acc)) * (B / b_den) + (r_int / (a_den * scale_acc)).
+        var q_poly = try polyIntFromOwned(alloc, q_buf.?);
+        q_buf = null;
+        errdefer q_poly.deinit(alloc);
+        var r_poly = try polyIntFromOwned(alloc, r_buf.?);
+        r_buf = null;
+        errdefer r_poly.deinit(alloc);
+
+        var q_den = IntegerCoeff.zero;
+        errdefer q_den.deinit(alloc);
+        try q_den.mul(alloc, a_den, &scale_acc);
+        var r_den = try q_den.clone(alloc);
+        errdefer r_den.deinit(alloc);
+
+        if (!b_den.isOne() and !q_poly.isZero()) {
+            const q_scaled = try q_poly.scale(alloc, b_den);
+            q_poly.deinit(alloc);
+            q_poly = q_scaled;
+        }
+
+        var q_rat = try fromNumDenCanonical(alloc, &q_poly, &q_den);
+        errdefer q_rat.deinit(alloc);
+        const r_rat = try fromNumDenCanonical(alloc, &r_poly, &r_den);
+        return .{ .q = q_rat, .r = r_rat };
+    }
+
     pub fn divRem(self: *const Rational, alloc: Allocator, divisor: *const Rational) Error!DivRem {
         if (divisor.isZero()) return error.DivisionByZero;
         if (self.num.coeffs.len < divisor.num.coeffs.len) {
             return .{ .q = initZero(), .r = try self.clone(alloc) };
         }
         const d_deg = divisor.num.coeffs.len - 1;
+        if (d_deg == 0) {
+            // Dividing by constant rational b_num[0] / b_den
+            var q_poly = try self.num.scale(alloc, &divisor.den);
+            errdefer q_poly.deinit(alloc);
+            var q_den = IntegerCoeff.zero;
+            errdefer q_den.deinit(alloc);
+            try q_den.mul(alloc, &self.den, &divisor.num.coeffs[0]);
+            const q_rat = try fromNumDenCanonical(alloc, &q_poly, &q_den);
+            return .{ .q = q_rat, .r = initZero() };
+        }
+
+        // Fast exact-division check when deg >= 16: try PolyInt.divExact (uses 1-prime modular CRT!)
         const q_len = self.num.coeffs.len - d_deg;
-
-        const r_buf = try self.toRationalSlice(alloc);
-        defer freeRationalSlice(alloc, r_buf);
-        const d_buf = try divisor.toRationalSlice(alloc);
-        defer freeRationalSlice(alloc, d_buf);
-
-        const q_buf = try alloc.alloc(RationalCoeff, q_len);
-        @memset(q_buf, .zero);
-        defer freeRationalSlice(alloc, q_buf);
-
-        var lc_inv = RationalCoeff.zero;
-        defer lc_inv.deinit(alloc);
-        lc_inv.inv(alloc, &d_buf[d_deg]) catch unreachable;
-
-        var i: usize = q_len;
-        while (i > 0) {
-            i -= 1;
-            if (r_buf[i + d_deg].isZero()) continue;
-            try q_buf[i].mul(alloc, &r_buf[i + d_deg], &lc_inv);
-            r_buf[i + d_deg].deinit(alloc);
-            r_buf[i + d_deg] = .zero;
-            for (0..d_deg) |j| {
-                if (d_buf[j].isZero()) continue;
-                try r_buf[i + j].subMul(alloc, &q_buf[i], &d_buf[j]);
+        if (d_deg >= 16 and q_len >= 16) {
+            const lc_d = divisor.num.leadingCoeff();
+            var tmp_q = IntegerCoeff.zero;
+            defer tmp_q.deinit(alloc);
+            if (tmp_q.divExactChecked(alloc, self.num.leadingCoeff(), lc_d)) |_| {
+                if (self.num.divExact(alloc, &divisor.num)) |q_exact| {
+                    var q_poly = q_exact;
+                    errdefer q_poly.deinit(alloc);
+                    if (!divisor.den.isOne()) {
+                        const qs = try q_poly.scale(alloc, &divisor.den);
+                        q_poly.deinit(alloc);
+                        q_poly = qs;
+                    }
+                    var q_den = try self.den.clone(alloc);
+                    errdefer q_den.deinit(alloc);
+                    const q_rat = try fromNumDenCanonical(alloc, &q_poly, &q_den);
+                    return .{ .q = q_rat, .r = initZero() };
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NonExactDivision, error.DivisionByZero => {},
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NonExactDivision, error.DivisionByZero => {},
             }
         }
 
-        var q = try fromRationalSlice(alloc, q_buf);
-        errdefer q.deinit(alloc);
-        const r = try fromRationalSlice(alloc, r_buf[0..d_deg]);
-        return .{ .q = q, .r = r };
+        return divRemIntegerScaled(alloc, &self.num, &self.den, &divisor.num, &divisor.den);
     }
 
     pub fn divExact(self: *const Rational, alloc: Allocator, divisor: *const Rational) Error!Rational {
@@ -472,8 +748,213 @@ pub const Rational = struct {
         return l_rat.makeMonic(alloc);
     }
 
+    /// Modular CRT + common-denominator Wang reconstruction for coprime integer polynomials `a0, b0`:
+    /// finds `u_num, v_num in Z[x]` and `den > 0` such that `u_num * a0 + v_num * b0 == den` (exact verified!).
+    fn gcdExtCoprimeModular(
+        alloc: Allocator,
+        a0: *const PolyInt,
+        b0: *const PolyInt,
+    ) Allocator.Error!?struct { u: PolyInt, v: PolyInt, den: IntegerCoeff } {
+        const da = a0.coeffs.len - 1;
+        const db = b0.coeffs.len - 1;
+        if (da == 0 or db == 0) return null;
+        const u_len = db;
+        const v_len = da;
+        const total = u_len + v_len;
+
+        const acc = try alloc.alloc(IntegerCoeff, total);
+        @memset(acc, .zero);
+        defer freeIntSlice(alloc, acc);
+        const cand = try alloc.alloc(IntegerCoeff, total);
+        @memset(cand, .zero);
+        defer freeIntSlice(alloc, cand);
+
+        var m_acc = IntegerCoeff.zero;
+        defer m_acc.deinit(alloc);
+        var den_cand = IntegerCoeff.one;
+        defer den_cand.deinit(alloc);
+
+        const lc_a = a0.leadingCoeff();
+        const lc_b = b0.leadingCoeff();
+        var p_iter = primes.CrtPrimeIter{};
+        var primes_used: usize = 0;
+
+        while (primes_used < 256) {
+            const p = p_iter.next();
+            const p_mod = Modulus.init(p) catch unreachable;
+            if (p_mod.fromInteger(lc_a) == 0 or p_mod.fromInteger(lc_b) == 0) continue;
+
+            var am = try a0.toModular(alloc, p_mod);
+            defer am.deinit(alloc);
+            var bm = try b0.toModular(alloc, p_mod);
+            defer bm.deinit(alloc);
+
+            var ge = am.gcdExt(alloc, &bm) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            };
+            defer ge.deinit(alloc);
+            if (!ge.g.isOne()) continue; // unlucky prime where gcd mod p != 1
+
+            primes_used += 1;
+            if (primes_used == 1) {
+                for (0..u_len) |i| try acc[i].setU64(alloc, ge.s.coeff(i));
+                for (0..v_len) |i| try acc[u_len + i].setU64(alloc, ge.t.coeff(i));
+                try m_acc.setU64(alloc, p);
+            } else {
+                const m_mod_p = p_mod.fromInteger(&m_acc);
+                const m_inv = p_mod.inv(m_mod_p) catch unreachable;
+                const m_inv_p = p_mod.initPrecon(m_inv);
+                var k_int = IntegerCoeff.zero;
+                defer k_int.deinit(alloc);
+
+                for (0..u_len) |i| {
+                    const ai_p = p_mod.fromInteger(&acc[i]);
+                    const u_p = p_mod.mulPrecon(p_mod.sub(ge.s.coeff(i), ai_p), m_inv_p);
+                    if (u_p != 0) {
+                        try k_int.setU64(alloc, u_p);
+                        try acc[i].addMul(alloc, &k_int, &m_acc);
+                    }
+                }
+                for (0..v_len) |i| {
+                    const ai_p = p_mod.fromInteger(&acc[u_len + i]);
+                    const u_p = p_mod.mulPrecon(p_mod.sub(ge.t.coeff(i), ai_p), m_inv_p);
+                    if (u_p != 0) {
+                        try k_int.setU64(alloc, u_p);
+                        try acc[u_len + i].addMul(alloc, &k_int, &m_acc);
+                    }
+                }
+                var p_int = IntegerCoeff.zero;
+                defer p_int.deinit(alloc);
+                try p_int.setU64(alloc, p);
+                try m_acc.mul(alloc, &m_acc, &p_int);
+            }
+
+            // Attempt reconstruction on powers of 2 and every 2 primes after 4
+            const try_now = (primes_used == 1) or (primes_used == 2) or (primes_used == 4) or
+                (primes_used >= 6 and (primes_used & 1) == 0);
+            if (!try_now) continue;
+
+            if (try reconstructSliceCommonDen(alloc, acc, &m_acc, cand, &den_cand)) {
+                var u_poly = try PolyInt.fromSlice(alloc, cand[0..u_len]);
+                errdefer u_poly.deinit(alloc);
+                var v_poly = try PolyInt.fromSlice(alloc, cand[u_len..total]);
+                errdefer v_poly.deinit(alloc);
+
+                // Exact verification: u_poly * a0 + v_poly * b0 == den_cand!
+                var ua = try u_poly.mul(alloc, a0);
+                defer ua.deinit(alloc);
+                var vb = try v_poly.mul(alloc, b0);
+                defer vb.deinit(alloc);
+                var sum = try ua.add(alloc, &vb);
+                defer sum.deinit(alloc);
+
+                if (sum.coeffs.len == 1 and sum.coeffs[0].eql(&den_cand)) {
+                    const d_out = try den_cand.clone(alloc);
+                    return .{ .u = u_poly, .v = v_poly, .den = d_out };
+                }
+                u_poly.deinit(alloc);
+                v_poly.deinit(alloc);
+            }
+        }
+        return null;
+    }
+
     /// Extended Euclidean algorithm over `Q[x]`: `g` is monic and `self*s + other*t == g`.
     pub fn gcdExt(self: *const Rational, alloc: Allocator, other: *const Rational) Allocator.Error!GcdExt {
+        if (self.isZero() and other.isZero()) {
+            return .{ .g = initZero(), .s = initZero(), .t = initZero() };
+        }
+        if (other.isZero()) {
+            var lc = try self.leadingCoeff(alloc);
+            defer lc.deinit(alloc);
+            var lc_inv = RationalCoeff.zero;
+            defer lc_inv.deinit(alloc);
+            lc_inv.inv(alloc, &lc) catch unreachable;
+            var g = try self.scale(alloc, &lc_inv);
+            errdefer g.deinit(alloc);
+            const s = try fromConstant(alloc, &lc_inv);
+            return .{ .g = g, .s = s, .t = initZero() };
+        }
+        if (self.isZero()) {
+            var lc = try other.leadingCoeff(alloc);
+            defer lc.deinit(alloc);
+            var lc_inv = RationalCoeff.zero;
+            defer lc_inv.deinit(alloc);
+            lc_inv.inv(alloc, &lc) catch unreachable;
+            var g = try other.scale(alloc, &lc_inv);
+            errdefer g.deinit(alloc);
+            const t = try fromConstant(alloc, &lc_inv);
+            return .{ .g = g, .s = initZero(), .t = t };
+        }
+
+        // Modular CRT fast path when degrees >= 4: extract integer gcd, solve coprime Bezout mod p, verify!
+        if (self.num.coeffs.len >= 5 and other.num.coeffs.len >= 5) {
+            var g_int = try self.num.gcd(alloc, &other.num);
+            defer g_int.deinit(alloc);
+            var a0 = self.num.divExact(alloc, &g_int) catch unreachable;
+            defer a0.deinit(alloc);
+            var b0 = other.num.divExact(alloc, &g_int) catch unreachable;
+            defer b0.deinit(alloc);
+
+            if (a0.coeffs.len > 1 and b0.coeffs.len > 1) {
+                if (try gcdExtCoprimeModular(alloc, &a0, &b0)) |bez| {
+                    var u = bez.u;
+                    errdefer u.deinit(alloc);
+                    var v = bez.v;
+                    errdefer v.deinit(alloc);
+                    var bez_den = bez.den;
+                    defer bez_den.deinit(alloc);
+
+                    // u * a0 + v * b0 = bez_den => (u * a_den / (bez_den * lc(g_int))) * (A / a_den)
+                    //                            + (v * b_den / (bez_den * lc(g_int))) * (B / b_den) = g_int / lc(g_int)
+                    const lc_g = g_int.leadingCoeff();
+                    var g_num = try g_int.clone(alloc);
+                    errdefer g_num.deinit(alloc);
+                    var g_den = try lc_g.clone(alloc);
+                    errdefer g_den.deinit(alloc);
+                    var g_rat = try fromNumDenCanonical(alloc, &g_num, &g_den);
+                    errdefer g_rat.deinit(alloc);
+
+                    var base_den = IntegerCoeff.zero;
+                    defer base_den.deinit(alloc);
+                    try base_den.mul(alloc, &bez_den, lc_g);
+
+                    var s_num = if (self.den.isOne()) blk: {
+                        const tmp = u;
+                        u = PolyInt.initZero();
+                        break :blk tmp;
+                    } else blk: {
+                        const sc = try u.scale(alloc, &self.den);
+                        u.deinit(alloc);
+                        u = PolyInt.initZero();
+                        break :blk sc;
+                    };
+                    errdefer s_num.deinit(alloc);
+                    var s_den = try base_den.clone(alloc);
+                    errdefer s_den.deinit(alloc);
+                    var s_rat = try fromNumDenCanonical(alloc, &s_num, &s_den);
+                    errdefer s_rat.deinit(alloc);
+
+                    var t_num = if (other.den.isOne()) blk: {
+                        const tmp = v;
+                        v = PolyInt.initZero();
+                        break :blk tmp;
+                    } else blk: {
+                        const sc = try v.scale(alloc, &other.den);
+                        v.deinit(alloc);
+                        v = PolyInt.initZero();
+                        break :blk sc;
+                    };
+                    errdefer t_num.deinit(alloc);
+                    var t_den = try base_den.clone(alloc);
+                    errdefer t_den.deinit(alloc);
+                    const t_rat = try fromNumDenCanonical(alloc, &t_num, &t_den);
+                    return .{ .g = g_rat, .s = s_rat, .t = t_rat };
+                }
+            }
+        }
+
         var old_r = try self.clone(alloc);
         errdefer old_r.deinit(alloc);
         var r = try other.clone(alloc);
@@ -662,19 +1143,39 @@ pub const Rational = struct {
     /// Formal antiderivative with constant term `0`.
     pub fn integral(self: *const Rational, alloc: Allocator) Allocator.Error!Rational {
         if (self.isZero()) return initZero();
-        const out_len = self.num.coeffs.len + 1;
-        const buf = try alloc.alloc(RationalCoeff, out_len);
-        @memset(buf, .zero);
-        defer freeRationalSlice(alloc, buf);
+        const n = self.num.coeffs.len;
+        const out_len = n + 1;
 
-        for (0..self.num.coeffs.len) |i| {
+        // Compute L = lcm(1, 2, ..., n) in pure Integer arithmetic (zero per-term Rational GCDs!).
+        var lcm_val = IntegerCoeff.one;
+        defer lcm_val.deinit(alloc);
+        var idx_int = IntegerCoeff.zero;
+        defer idx_int.deinit(alloc);
+        for (0..n) |i| {
             if (self.num.coeffs[i].isZero()) continue;
-            var den_i = try IntegerCoeff.initU64(alloc, @intCast(i + 1));
-            defer den_i.deinit(alloc);
-            try den_i.mul(alloc, &den_i, &self.den);
-            buf[i + 1] = RationalCoeff.initFromIntegers(alloc, &self.num.coeffs[i], &den_i) catch unreachable;
+            try idx_int.setU64(alloc, @intCast(i + 1));
+            try lcm_val.lcm(alloc, &lcm_val, &idx_int);
         }
-        return fromRationalSlice(alloc, buf);
+
+        const buf = try alloc.alloc(IntegerCoeff, out_len);
+        @memset(buf, .zero);
+        errdefer freeIntSlice(alloc, buf);
+
+        var mult = IntegerCoeff.zero;
+        defer mult.deinit(alloc);
+        for (0..n) |i| {
+            if (self.num.coeffs[i].isZero()) continue;
+            try idx_int.setU64(alloc, @intCast(i + 1));
+            mult.divExact(alloc, &lcm_val, &idx_int) catch unreachable;
+            try buf[i + 1].mul(alloc, &self.num.coeffs[i], &mult);
+        }
+
+        var num_poly = try polyIntFromOwned(alloc, buf);
+        errdefer num_poly.deinit(alloc);
+        var den_out = IntegerCoeff.zero;
+        errdefer den_out.deinit(alloc);
+        try den_out.mul(alloc, &self.den, &lcm_val);
+        return fromNumDenCanonical(alloc, &num_poly, &den_out);
     }
 
     pub fn eval(self: *const Rational, alloc: Allocator, x: *const RationalCoeff) Allocator.Error!RationalCoeff {
@@ -768,13 +1269,7 @@ pub const Rational = struct {
 
     pub fn mulLow(self: *const Rational, alloc: Allocator, other: *const Rational, n: usize) Allocator.Error!Rational {
         if (n == 0 or self.isZero() or other.isZero()) return initZero();
-        var a_tr = try self.num.truncate(alloc, n);
-        defer a_tr.deinit(alloc);
-        var b_tr = try other.num.truncate(alloc, n);
-        defer b_tr.deinit(alloc);
-        var prod = try a_tr.mul(alloc, &b_tr);
-        defer prod.deinit(alloc);
-        var prod_tr = try prod.truncate(alloc, n);
+        var prod_tr = try self.num.mulLow(alloc, &other.num, n);
         errdefer prod_tr.deinit(alloc);
         if (prod_tr.isZero()) return initZero();
 
@@ -784,35 +1279,131 @@ pub const Rational = struct {
         return fromNumDenCanonical(alloc, &prod_tr, &d);
     }
 
-    /// Multiplicative series inverse `1 / self mod x^n` via quadratic Newton iteration.
+    /// Pure-integer series inversion `1 / A mod x^n` when `A[0] == ±1` (result is in `Z[x]`).
+    fn invSeriesUnitInt(alloc: Allocator, a: *const PolyInt, n: usize) Allocator.Error!PolyInt {
+        const neg_unit = a.coeffs[0].isNegative();
+        if (n == 1) return PolyInt.fromI64(alloc, if (neg_unit) -1 else 1);
+
+        // Small n <= 24 or sparse divisor (a.coeffs.len <= 16): direct exact recurrence!
+        // For sparse divisor of degree m, recurrence takes O(n * m) vs O(M(n)) huge-coeff Newton!
+        if (n <= 24 or a.coeffs.len <= 16) {
+            const g_buf = try alloc.alloc(IntegerCoeff, n);
+            @memset(g_buf, .zero);
+            errdefer freeIntSlice(alloc, g_buf);
+            try g_buf[0].setI64(alloc, if (neg_unit) -1 else 1);
+            const m = @min(a.coeffs.len - 1, n - 1);
+            for (1..n) |k| {
+                const lim = @min(k, m);
+                for (1..lim + 1) |j| {
+                    if (a.coeffs[j].isZero() or g_buf[k - j].isZero()) continue;
+                    if (neg_unit) {
+                        try g_buf[k].addMul(alloc, &a.coeffs[j], &g_buf[k - j]);
+                    } else {
+                        try g_buf[k].subMul(alloc, &a.coeffs[j], &g_buf[k - j]);
+                    }
+                }
+            }
+            return polyIntFromOwned(alloc, g_buf);
+        }
+
+        // Half-size pure-integer Newton iteration:
+        // Given G with A * G ≡ 1 (mod x^k), let H = (A * G)[k..2k] (length <= k),
+        // then G_next = G - x^k * ((H * G) mod x^k)!
+        var g = try invSeriesUnitInt(alloc, a, 16);
+        errdefer g.deinit(alloc);
+        var k: usize = 16;
+        while (k < n) {
+            const k2 = @min(2 * k, n);
+            const hi_len = k2 - k;
+            var ag = try a.mulLow(alloc, &g, k2);
+            defer ag.deinit(alloc);
+            var h = try ag.shiftRight(alloc, k);
+            defer h.deinit(alloc);
+            if (!h.isZero()) {
+                var corr = try h.mulLow(alloc, &g, hi_len);
+                defer corr.deinit(alloc);
+                var corr_sh = try corr.shiftLeft(alloc, k);
+                defer corr_sh.deinit(alloc);
+                const next_g = try g.sub(alloc, &corr_sh);
+                g.deinit(alloc);
+                g = next_g;
+            }
+            k = k2;
+        }
+        return g;
+    }
+
+    /// Multiplicative series inverse `1 / self mod x^n` via pure-integer Newton iteration.
     pub fn invSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (c0.isZero()) return error.NotInvertible;
+        if (self.num.coeffs.len == 0 or self.num.coeffs[0].isZero()) return error.NotInvertible;
 
-        var c0_inv = RationalCoeff.zero;
-        defer c0_inv.deinit(alloc);
-        c0_inv.inv(alloc, &c0) catch unreachable;
+        const a0 = &self.num.coeffs[0];
+        if (a0.isOne() or (a0.isSmall() and a0.smallVal() == -1)) {
+            var inv_num = try invSeriesUnitInt(alloc, &self.num, n);
+            errdefer inv_num.deinit(alloc);
+            if (!self.den.isOne()) {
+                const sc = try inv_num.scale(alloc, &self.den);
+                inv_num.deinit(alloc);
+                inv_num = sc;
+            }
+            return .{ .num = inv_num, .den = .one };
+        }
 
-        var g = try fromConstant(alloc, &c0_inv);
-        errdefer g.deinit(alloc);
-        var two = try fromI64(alloc, 2);
-        defer two.deinit(alloc);
+        // General A[0] != ±1: pure-integer scaled Newton (A * G ≡ D mod x^k, D = A[0]^e).
+        var g_num = try PolyInt.fromI64(alloc, 1);
+        errdefer g_num.deinit(alloc);
+        var g_den = try a0.clone(alloc);
+        errdefer g_den.deinit(alloc);
+        if (g_den.isNegative()) {
+            try g_den.negate(alloc);
+            const ng = try g_num.neg(alloc);
+            g_num.deinit(alloc);
+            g_num = ng;
+        }
 
         var k: usize = 1;
         while (k < n) {
             const k2 = @min(2 * k, n);
-            var fg = try self.mulLow(alloc, &g, k2);
-            defer fg.deinit(alloc);
-            var two_minus_fg = try two.sub(alloc, &fg);
-            defer two_minus_fg.deinit(alloc);
-            const next_g = try g.mulLow(alloc, &two_minus_fg, k2);
-            g.deinit(alloc);
-            g = next_g;
+            const hi_len = k2 - k;
+            // A * G_num ≡ G_den (mod x^k) => high part H = (A * G_num)[k..k2]
+            // G_next_num = G_num * G_den - x^k * ((H * G_num) mod x^{hi_len}), G_next_den = G_den^2.
+            var ag = try self.num.mulLow(alloc, &g_num, k2);
+            defer ag.deinit(alloc);
+            var h = try ag.shiftRight(alloc, k);
+            defer h.deinit(alloc);
+
+            var g_scaled = try g_num.scale(alloc, &g_den);
+            errdefer g_scaled.deinit(alloc);
+            if (!h.isZero()) {
+                var hg = try h.mulLow(alloc, &g_num, hi_len);
+                defer hg.deinit(alloc);
+                var hg_sh = try hg.shiftLeft(alloc, k);
+                defer hg_sh.deinit(alloc);
+                const diff = try g_scaled.sub(alloc, &hg_sh);
+                g_scaled.deinit(alloc);
+                g_scaled = diff;
+            }
+            g_num.deinit(alloc);
+            g_num = g_scaled;
+            try g_den.mul(alloc, &g_den, &g_den);
+
+            // Keep denominator minimal by dividing out common content with g_den.
+            var g_cand = Rational{ .num = g_num, .den = g_den };
+            g_num = PolyInt.initZero();
+            g_den = .one;
+            try g_cand.canonicalize(alloc);
+            g_num = g_cand.num;
+            g_den = g_cand.den;
             k = k2;
         }
-        return g;
+
+        if (!self.den.isOne()) {
+            const sc = try g_num.scale(alloc, &self.den);
+            g_num.deinit(alloc);
+            g_num = sc;
+        }
+        return fromNumDenCanonical(alloc, &g_num, &g_den);
     }
 
     /// Series division `self / divisor mod x^n`.
@@ -993,99 +1584,193 @@ pub const Rational = struct {
         return g;
     }
 
-    /// Formal square root `sqrt(self) mod x^n` via Newton iteration (requires `self(0) == 1`).
-    pub fn sqrtSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
+    /// Formal inverse square root `1 / sqrt(self) mod x^n` via half-size pure-integer Newton
+    /// (requires `self(0) == 1`).
+    pub fn invSqrtSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (!c0.isOne()) return error.InvalidSeriesConstant;
+        if (self.num.coeffs.len == 0 or !self.num.coeffs[0].eql(&self.den)) return error.InvalidSeriesConstant;
         if (n == 1) return fromI64(alloc, 1);
 
-        // Compute h = 1 / sqrt(f) mod x^n, then return f * h mod x^n.
-        var h = try fromI64(alloc, 1);
-        defer h.deinit(alloc);
-        var one = try fromI64(alloc, 1);
-        defer one.deinit(alloc);
-        var half = try RationalCoeff.initRatio(alloc, 1, 2);
-        defer half.deinit(alloc);
+        // Pure-integer half-size Newton: maintain H_num / H_den with F * H^2 ≡ 1 (mod x^k).
+        // Let A = self.num, d = self.den. Then A * H_num^2 ≡ d * H_den^2 (mod x^k).
+        // High part E = (A * H_num^2)[k..k2] => H_next_num = 2 * d * H_den^2 * H_num - x^k * ((E * H_num) mod x^{k2-k}),
+        // H_next_den = 2 * d * H_den^3.
+        var h_num = try PolyInt.fromI64(alloc, 1);
+        errdefer h_num.deinit(alloc);
+        var h_den = IntegerCoeff.one;
+        errdefer h_den.deinit(alloc);
+        var two_int = try IntegerCoeff.initI64(alloc, 2);
+        defer two_int.deinit(alloc);
 
         var k: usize = 1;
         while (k < n) {
             const k2 = @min(2 * k, n);
-            var h2 = try h.mulLow(alloc, &h, k2);
+            const hi_len = k2 - k;
+            var h2 = try h_num.mulLow(alloc, &h_num, k2);
             defer h2.deinit(alloc);
-            var fh2 = try self.mulLow(alloc, &h2, k2);
-            defer fh2.deinit(alloc);
-            var diff = try one.sub(alloc, &fh2);
-            defer diff.deinit(alloc);
-            var h_diff = try h.mulLow(alloc, &diff, k2);
-            defer h_diff.deinit(alloc);
-            var corr = try h_diff.scale(alloc, &half);
-            defer corr.deinit(alloc);
-            const next_h = try h.add(alloc, &corr);
-            h.deinit(alloc);
-            h = next_h;
+            var ah2 = try self.num.mulLow(alloc, &h2, k2);
+            defer ah2.deinit(alloc);
+            var e_hi = try ah2.shiftRight(alloc, k);
+            defer e_hi.deinit(alloc);
+
+            var scale_f = IntegerCoeff.zero;
+            defer scale_f.deinit(alloc);
+            try scale_f.mul(alloc, &h_den, &h_den);
+            try scale_f.mul(alloc, &scale_f, &self.den);
+            try scale_f.mul(alloc, &scale_f, &two_int); // 2 * d * h_den^2
+
+            var next_num = try h_num.scale(alloc, &scale_f);
+            errdefer next_num.deinit(alloc);
+            if (!e_hi.isZero()) {
+                var eh = try e_hi.mulLow(alloc, &h_num, hi_len);
+                defer eh.deinit(alloc);
+                var eh_sh = try eh.shiftLeft(alloc, k);
+                defer eh_sh.deinit(alloc);
+                const diff = try next_num.sub(alloc, &eh_sh);
+                next_num.deinit(alloc);
+                next_num = diff;
+            }
+            var next_den = IntegerCoeff.zero;
+            errdefer next_den.deinit(alloc);
+            try next_den.mul(alloc, &scale_f, &h_den); // 2 * d * h_den^3
+
+            h_num.deinit(alloc);
+            h_den.deinit(alloc);
+            var h_cand = Rational{ .num = next_num, .den = next_den };
+            try h_cand.canonicalize(alloc);
+            h_num = h_cand.num;
+            h_den = h_cand.den;
             k = k2;
         }
+        return .{ .num = h_num, .den = h_den };
+    }
+
+    /// Formal square root `sqrt(self) mod x^n` via pure-integer Newton iteration (requires `self(0) == 1`).
+    pub fn sqrtSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
+        if (n == 0) return initZero();
+        if (self.num.coeffs.len == 0 or !self.num.coeffs[0].eql(&self.den)) return error.InvalidSeriesConstant;
+        if (n == 1) return fromI64(alloc, 1);
+
+        var h = try self.invSqrtSeries(alloc, n);
+        defer h.deinit(alloc);
         return self.mulLow(alloc, &h, n);
+    }
+
+    /// Unified pure-integer differential-equation recurrence for `sin/cos` (`sign = -1`)
+    /// and `sinh/cosh` (`sign = +1`): zero divisions and zero Rational GCDs inside the loop!
+    fn trigHypRecurrence(self: *const Rational, alloc: Allocator, n: usize, comptime cos_sign: i8) Allocator.Error!SinCos {
+        if (n == 0) return .{ .sin = initZero(), .cos = initZero() };
+        if (n == 1) {
+            return .{ .sin = initZero(), .cos = try fromI64(alloc, 1) };
+        }
+        const m = @min(self.num.coeffs.len -| 1, n - 1);
+        if (m == 0) {
+            return .{ .sin = initZero(), .cos = try fromI64(alloc, 1) };
+        }
+
+        // Precompute w[j] = j * c_j * d^(j - 1) for j = 1..m.
+        const w = try alloc.alloc(IntegerCoeff, m + 1);
+        @memset(w, .zero);
+        defer freeIntSlice(alloc, w);
+
+        var d_pow = IntegerCoeff.one;
+        defer d_pow.deinit(alloc);
+        var j_int = IntegerCoeff.zero;
+        defer j_int.deinit(alloc);
+        for (1..m + 1) |j| {
+            if (!self.num.coeffs[j].isZero()) {
+                try j_int.setU64(alloc, @intCast(j));
+                try w[j].mul(alloc, &self.num.coeffs[j], &j_int);
+                if (!d_pow.isOne()) try w[j].mul(alloc, &w[j], &d_pow);
+            }
+            if (j < m and !self.den.isOne()) {
+                try d_pow.mul(alloc, &d_pow, &self.den);
+            }
+        }
+
+        const sb = try alloc.alloc(IntegerCoeff, n);
+        @memset(sb, .zero);
+        defer freeIntSlice(alloc, sb);
+        const cb = try alloc.alloc(IntegerCoeff, n);
+        @memset(cb, .zero);
+        defer freeIntSlice(alloc, cb);
+        cb[0] = .one;
+
+        var ff = IntegerCoeff.one;
+        defer ff.deinit(alloc);
+        var term = IntegerCoeff.zero;
+        defer term.deinit(alloc);
+        var kmj = IntegerCoeff.zero;
+        defer kmj.deinit(alloc);
+
+        for (1..n) |k| {
+            const lim = @min(k, m);
+            try ff.setI64(alloc, 1);
+            for (1..lim + 1) |j| {
+                if (j > 1) {
+                    try kmj.setU64(alloc, @intCast(k - j + 1));
+                    try ff.mul(alloc, &ff, &kmj);
+                }
+                if (w[j].isZero()) continue;
+                try term.mul(alloc, &w[j], &ff);
+                if (!cb[k - j].isZero()) {
+                    try sb[k].addMul(alloc, &term, &cb[k - j]);
+                }
+                if (!sb[k - j].isZero()) {
+                    if (cos_sign < 0) {
+                        try cb[k].subMul(alloc, &term, &sb[k - j]);
+                    } else {
+                        try cb[k].addMul(alloc, &term, &sb[k - j]);
+                    }
+                }
+            }
+        }
+
+        const s_num_buf = try alloc.alloc(IntegerCoeff, n);
+        @memset(s_num_buf, .zero);
+        errdefer freeIntSlice(alloc, s_num_buf);
+        const c_num_buf = try alloc.alloc(IntegerCoeff, n);
+        @memset(c_num_buf, .zero);
+        errdefer freeIntSlice(alloc, c_num_buf);
+
+        var scale_k = IntegerCoeff.one;
+        defer scale_k.deinit(alloc);
+        var k_int = IntegerCoeff.zero;
+        defer k_int.deinit(alloc);
+
+        var idx: usize = n;
+        while (idx > 0) {
+            idx -= 1;
+            if (!sb[idx].isZero()) try s_num_buf[idx].mul(alloc, &sb[idx], &scale_k);
+            if (!cb[idx].isZero()) try c_num_buf[idx].mul(alloc, &cb[idx], &scale_k);
+            if (idx > 0) {
+                try k_int.setU64(alloc, @intCast(idx));
+                try scale_k.mul(alloc, &scale_k, &k_int);
+                if (!self.den.isOne()) try scale_k.mul(alloc, &scale_k, &self.den);
+            }
+        }
+
+        var s_poly = try polyIntFromOwned(alloc, s_num_buf);
+        errdefer s_poly.deinit(alloc);
+        var c_poly = try polyIntFromOwned(alloc, c_num_buf);
+        errdefer c_poly.deinit(alloc);
+
+        var s_den = try scale_k.clone(alloc);
+        errdefer s_den.deinit(alloc);
+        var c_den = try scale_k.clone(alloc);
+        errdefer c_den.deinit(alloc);
+
+        var sin_p = try fromNumDenCanonical(alloc, &s_poly, &s_den);
+        errdefer sin_p.deinit(alloc);
+        const cos_p = try fromNumDenCanonical(alloc, &c_poly, &c_den);
+        return .{ .sin = sin_p, .cos = cos_p };
     }
 
     /// Simultaneous `sin(self) mod x^n` and `cos(self) mod x^n` (requires `self(0) == 0`).
     pub fn sinCosSeries(self: *const Rational, alloc: Allocator, n: usize) Error!SinCos {
         if (n == 0) return .{ .sin = initZero(), .cos = initZero() };
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (!c0.isZero()) return error.InvalidSeriesConstant;
-
-        const f_len = @min(self.num.coeffs.len, n);
-        const f_buf = try alloc.alloc(RationalCoeff, f_len);
-        @memset(f_buf, .zero);
-        defer freeRationalSlice(alloc, f_buf);
-        for (0..f_len) |i| f_buf[i] = try self.coeff(alloc, i);
-
-        const s_buf = try alloc.alloc(RationalCoeff, n);
-        @memset(s_buf, .zero);
-        defer freeRationalSlice(alloc, s_buf);
-
-        const c_buf = try alloc.alloc(RationalCoeff, n);
-        @memset(c_buf, .zero);
-        defer freeRationalSlice(alloc, c_buf);
-        c_buf[0] = .one;
-
-        var term = RationalCoeff.zero;
-        defer term.deinit(alloc);
-        var j_rat = RationalCoeff.zero;
-        defer j_rat.deinit(alloc);
-        var inv_k = RationalCoeff.zero;
-        defer inv_k.deinit(alloc);
-
-        for (1..n) |k| {
-            const max_j = @min(k, if (f_len > 0) f_len - 1 else 0);
-            var s_acc = RationalCoeff.zero;
-            defer s_acc.deinit(alloc);
-            var c_acc = RationalCoeff.zero;
-            defer c_acc.deinit(alloc);
-
-            for (1..max_j + 1) |j| {
-                if (f_buf[j].isZero()) continue;
-                try j_rat.setInt(alloc, j);
-                try term.mul(alloc, &j_rat, &f_buf[j]);
-                if (!c_buf[k - j].isZero()) {
-                    try s_acc.addMul(alloc, &term, &c_buf[k - j]);
-                }
-                if (!s_buf[k - j].isZero()) {
-                    try c_acc.subMul(alloc, &term, &s_buf[k - j]);
-                }
-            }
-            try inv_k.setRatio(alloc, 1, k);
-            try s_buf[k].mul(alloc, &s_acc, &inv_k);
-            try c_buf[k].mul(alloc, &c_acc, &inv_k);
-        }
-
-        var sin_p = try fromRationalSlice(alloc, s_buf);
-        errdefer sin_p.deinit(alloc);
-        const cos_p = try fromRationalSlice(alloc, c_buf);
-        return .{ .sin = sin_p, .cos = cos_p };
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
+        return self.trigHypRecurrence(alloc, n, -1);
     }
 
     pub fn sinSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
@@ -1110,9 +1795,7 @@ pub const Rational = struct {
     /// (requires `self(0) == 0`).
     pub fn asinSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (!c0.isZero()) return error.InvalidSeriesConstant;
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
         if (n == 1) return initZero();
 
         var f_tr = try self.truncate(alloc, n);
@@ -1125,9 +1808,9 @@ pub const Rational = struct {
         defer one.deinit(alloc);
         var one_minus_f2 = try one.sub(alloc, &f2);
         defer one_minus_f2.deinit(alloc);
-        var sq = try one_minus_f2.sqrtSeries(alloc, n - 1);
-        defer sq.deinit(alloc);
-        var q = try df.divSeries(alloc, &sq, n - 1);
+        var inv_sq = try one_minus_f2.invSqrtSeries(alloc, n - 1);
+        defer inv_sq.deinit(alloc);
+        var q = try df.mulLow(alloc, &inv_sq, n - 1);
         defer q.deinit(alloc);
         return q.integral(alloc);
     }
@@ -1136,9 +1819,7 @@ pub const Rational = struct {
     /// (requires `self(0) == 0`).
     pub fn atanSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
         if (n == 0) return initZero();
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (!c0.isZero()) return error.InvalidSeriesConstant;
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
         if (n == 1) return initZero();
 
         var f_tr = try self.truncate(alloc, n);
@@ -1159,32 +1840,9 @@ pub const Rational = struct {
     /// Simultaneous `sinh(self) mod x^n` and `cosh(self) mod x^n` (requires `self(0) == 0`).
     pub fn sinhCoshSeries(self: *const Rational, alloc: Allocator, n: usize) Error!struct { sinh: Rational, cosh: Rational } {
         if (n == 0) return .{ .sinh = initZero(), .cosh = initZero() };
-        var c0 = try self.coeff(alloc, 0);
-        defer c0.deinit(alloc);
-        if (!c0.isZero()) return error.InvalidSeriesConstant;
-
-        var e_pos = try self.expSeries(alloc, n);
-        defer e_pos.deinit(alloc);
-        var neg_self = try self.neg(alloc);
-        defer neg_self.deinit(alloc);
-        var e_neg = try neg_self.expSeries(alloc, n);
-        defer e_neg.deinit(alloc);
-
-        var half = RationalCoeff.initRatio(alloc, @as(i64, 1), @as(i64, 2)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.DivisionByZero => unreachable,
-        };
-        defer half.deinit(alloc);
-
-        var diff = try e_pos.sub(alloc, &e_neg);
-        defer diff.deinit(alloc);
-        var sum = try e_pos.add(alloc, &e_neg);
-        defer sum.deinit(alloc);
-
-        var sh = try diff.scale(alloc, &half);
-        errdefer sh.deinit(alloc);
-        const ch = try sum.scale(alloc, &half);
-        return .{ .sinh = sh, .cosh = ch };
+        if (self.num.coeffs.len > 0 and !self.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
+        const sc = try self.trigHypRecurrence(alloc, n, 1);
+        return .{ .sinh = sc.sin, .cosh = sc.cos };
     }
 
     pub fn sinhSeries(self: *const Rational, alloc: Allocator, n: usize) Error!Rational {
@@ -1231,36 +1889,121 @@ pub const Rational = struct {
         return scaled.expSeries(alloc, n);
     }
 
-    /// Truncated series composition `self(g(x)) mod x^n` (requires `g(0) == 0`).
+    /// Truncated series composition `self(g(x)) mod x^n` via pure-integer Brent–Kung BSGS
+    /// (requires `g(0) == 0`).
     pub fn composeSeries(self: *const Rational, alloc: Allocator, g: *const Rational, n: usize) Error!Rational {
         if (n == 0 or self.isZero()) return initZero();
-        var g0 = try g.coeff(alloc, 0);
-        defer g0.deinit(alloc);
-        if (!g0.isZero()) return error.InvalidSeriesConstant;
+        if (g.num.coeffs.len > 0 and !g.num.coeffs[0].isZero()) return error.InvalidSeriesConstant;
 
-        const max_deg = @min(self.num.coeffs.len, n);
-        var c_last = try self.coeff(alloc, max_deg - 1);
-        defer c_last.deinit(alloc);
-        var acc = try fromConstant(alloc, &c_last);
+        const max_len = @min(self.num.coeffs.len, n);
+        if (max_len == 1 or g.isZero()) {
+            var c0 = try self.coeff(alloc, 0);
+            defer c0.deinit(alloc);
+            return fromConstant(alloc, &c0);
+        }
+
+        // Write self = P(x) / d_p, g = G(x) / d_g.
+        // Then self(g(x)) = (sum_{i=0}^{L-1} P_i * d_g^{L-1-i} * G(x)^i) / (d_p * d_g^{L-1}) mod x^n.
+        // Use Brent–Kung BSGS with m = ceil(sqrt(L)) in pure PolyInt!
+        const m: usize = @max(1, std.math.sqrt(max_len));
+        const g_pows = try alloc.alloc(PolyInt, m + 1);
+        for (g_pows) |*gp| gp.* = PolyInt.initZero();
+        defer {
+            for (g_pows) |*gp| gp.deinit(alloc);
+            alloc.free(g_pows);
+        }
+        g_pows[0] = try PolyInt.fromI64(alloc, 1);
+        g_pows[1] = try g.num.truncate(alloc, n);
+        for (2..m + 1) |j| {
+            g_pows[j] = try g_pows[j - 1].mulLow(alloc, &g_pows[1], n);
+        }
+
+        // Precompute powers of d_g up to max_len - 1 (only when d_g != 1).
+        const dg_is_one = g.den.isOne();
+        var dg_m = IntegerCoeff.one;
+        defer dg_m.deinit(alloc);
+        const dg_small = try alloc.alloc(IntegerCoeff, m);
+        @memset(dg_small, .one);
+        defer freeIntSlice(alloc, dg_small);
+        if (!dg_is_one) {
+            for (1..m) |j| {
+                try dg_small[j].mul(alloc, &dg_small[j - 1], &g.den);
+            }
+            try dg_m.mul(alloc, &dg_small[m - 1], &g.den);
+        }
+
+        const num_blocks = (max_len + m - 1) / m;
+        var acc = PolyInt.initZero();
         errdefer acc.deinit(alloc);
+        var acc_den_exp: usize = 0;
 
-        var i: usize = max_deg - 1;
-        while (i > 0) {
-            i -= 1;
-            const prod = try acc.mulLow(alloc, g, n);
-            acc.deinit(alloc);
-            acc = prod;
-            if (!self.num.coeffs[i].isZero()) {
-                var ci = try self.coeff(alloc, i);
-                defer ci.deinit(alloc);
-                var cp = try fromConstant(alloc, &ci);
-                defer cp.deinit(alloc);
-                const next = try acc.add(alloc, &cp);
+        var blk_buf = try alloc.alloc(IntegerCoeff, n);
+        @memset(blk_buf, .zero);
+        defer freeIntSlice(alloc, blk_buf);
+        var scaled_c = IntegerCoeff.zero;
+        defer scaled_c.deinit(alloc);
+
+        var k: usize = num_blocks;
+        while (k > 0) {
+            k -= 1;
+            const start = k * m;
+            const end = @min(start + m, max_len);
+            const cnt = end - start;
+
+            // Reset blk_buf to zero and accumulate sum_{j=0}^{cnt-1} (P[start+j] * d_g^{cnt-1-j}) * G^j
+            for (blk_buf) |*v| {
+                if (!v.isZero()) try v.setI64(alloc, 0);
+            }
+            for (0..cnt) |j| {
+                const coeff_p = &self.num.coeffs[start + j];
+                if (coeff_p.isZero()) continue;
+                const gp = &g_pows[j];
+                if (dg_is_one or cnt - 1 - j == 0) {
+                    for (gp.coeffs, 0..) |*gc, t| {
+                        if (!gc.isZero()) try blk_buf[t].addMul(alloc, coeff_p, gc);
+                    }
+                } else {
+                    try scaled_c.mul(alloc, coeff_p, &dg_small[cnt - 1 - j]);
+                    for (gp.coeffs, 0..) |*gc, t| {
+                        if (!gc.isZero()) try blk_buf[t].addMul(alloc, &scaled_c, gc);
+                    }
+                }
+            }
+            var blk_poly = try PolyInt.fromSlice(alloc, blk_buf);
+            defer blk_poly.deinit(alloc);
+
+            if (k == num_blocks - 1) {
+                acc = blk_poly;
+                blk_poly = PolyInt.initZero();
+                acc_den_exp = cnt - 1;
+            } else {
+                // acc = acc * G^m + blk_poly * d_g^{acc_den_exp + 1} (since blk_poly has denominator d_g^{m-1})
+                var prod = try acc.mulLow(alloc, &g_pows[m], n);
+                defer prod.deinit(alloc);
+                if (!dg_is_one) {
+                    var blk_scale = IntegerCoeff.one;
+                    defer blk_scale.deinit(alloc);
+                    try blk_scale.pow(alloc, &g.den, @intCast(acc_den_exp + 1));
+                    const bs = try blk_poly.scale(alloc, &blk_scale);
+                    blk_poly.deinit(alloc);
+                    blk_poly = bs;
+                }
+                const next_acc = try prod.add(alloc, &blk_poly);
                 acc.deinit(alloc);
-                acc = next;
+                acc = next_acc;
+                acc_den_exp += m;
             }
         }
-        return acc;
+
+        var den_out = try self.den.clone(alloc);
+        errdefer den_out.deinit(alloc);
+        if (!dg_is_one and acc_den_exp > 0) {
+            var dg_tot = IntegerCoeff.one;
+            defer dg_tot.deinit(alloc);
+            try dg_tot.pow(alloc, &g.den, @intCast(acc_den_exp));
+            try den_out.mul(alloc, &den_out, &dg_tot);
+        }
+        return fromNumDenCanonical(alloc, &acc, &den_out);
     }
 
     /// Compositional inverse `g(x)` satisfying `self(g(x)) ≡ x (mod x^n)`
@@ -1314,124 +2057,155 @@ pub const Rational = struct {
     // Classical Orthogonal Polynomials
     // -------------------------------------------------------------------------
 
-    /// Legendre polynomial `P_n(x)`.
+    /// Legendre polynomial `P_n(x)` in O(n) via direct closed-form hypergeometric recurrence.
     pub fn legendreP(alloc: Allocator, n: usize) Allocator.Error!Rational {
         if (n == 0) return fromI64(alloc, 1);
         if (n == 1) return fromI64Slice(alloc, &.{ 0, 1 });
 
-        var p_prev2 = try fromI64(alloc, 1);
-        defer p_prev2.deinit(alloc);
-        var p_prev1 = try fromI64Slice(alloc, &.{ 0, 1 });
-        errdefer p_prev1.deinit(alloc);
+        const buf = try alloc.alloc(IntegerCoeff, n + 1);
+        @memset(buf, .zero);
+        errdefer freeIntSlice(alloc, buf);
 
-        var c1 = RationalCoeff.zero;
-        defer c1.deinit(alloc);
-        var c2 = RationalCoeff.zero;
-        defer c2.deinit(alloc);
-
-        for (2..n + 1) |k| {
-            c1.setRatio(alloc, 2 * k - 1, k) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.DivisionByZero => unreachable,
-            };
-            c2.setRatio(alloc, k - 1, k) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.DivisionByZero => unreachable,
-            };
-            var x_p1 = try p_prev1.shiftLeft(alloc, 1);
-            defer x_p1.deinit(alloc);
-            var t1 = try x_p1.scale(alloc, &c1);
-            defer t1.deinit(alloc);
-            var t2 = try p_prev2.scale(alloc, &c2);
-            defer t2.deinit(alloc);
-            const cur = try t1.sub(alloc, &t2);
-            p_prev2.deinit(alloc);
-            p_prev2 = p_prev1;
-            p_prev1 = cur;
+        // Compute leading coefficient of 2^n * P_n(x): c_n = binom(2n, n).
+        var c = IntegerCoeff.one;
+        defer c.deinit(alloc);
+        var num_t = IntegerCoeff.zero;
+        defer num_t.deinit(alloc);
+        var den_t = IntegerCoeff.zero;
+        defer den_t.deinit(alloc);
+        for (1..n + 1) |j| {
+            try num_t.setU64(alloc, @intCast(2 * (2 * j - 1)));
+            try c.mul(alloc, &c, &num_t);
+            try den_t.setU64(alloc, @intCast(j));
+            c.divExact(alloc, &c, &den_t) catch unreachable;
         }
-        return p_prev1;
+
+        buf[n] = try c.clone(alloc);
+        var min_tz: usize = c.trailingZeros();
+        const half = n / 2;
+        for (0..half) |k| {
+            const deg = n - 2 * k;
+            // c_{deg - 2} = -c_{deg} * deg * (deg - 1) / (2 * (k + 1) * (2*n - 2*k - 1))
+            try num_t.setU64(alloc, @as(u64, @intCast(deg)) * @as(u64, @intCast(deg - 1)));
+            try c.mul(alloc, &c, &num_t);
+            try den_t.setU64(alloc, @as(u64, @intCast(2 * (k + 1))) * @as(u64, @intCast(2 * n - 2 * k - 1)));
+            c.divExact(alloc, &c, &den_t) catch unreachable;
+            try c.negate(alloc);
+            buf[deg - 2] = try c.clone(alloc);
+            const tz = c.trailingZeros();
+            if (tz < min_tz) min_tz = tz;
+        }
+
+        const shift = @min(min_tz, n);
+        if (shift > 0) {
+            for (0..half + 1) |k| {
+                const idx = n - 2 * k;
+                try buf[idx].shiftRightTrunc(alloc, &buf[idx], shift);
+            }
+        }
+        var den_out = IntegerCoeff.one;
+        errdefer den_out.deinit(alloc);
+        if (n > shift) try den_out.shiftLeft(alloc, &den_out, n - shift);
+        return .{ .num = .{ .coeffs = buf }, .den = den_out };
     }
 
-    /// Chebyshev polynomial of the first kind `T_n(x)`.
+    /// Chebyshev polynomial of the first kind `T_n(x)` in O(n) via closed-form recurrence.
     pub fn chebyshevT(alloc: Allocator, n: usize) Allocator.Error!Rational {
         if (n == 0) return fromI64(alloc, 1);
         if (n == 1) return fromI64Slice(alloc, &.{ 0, 1 });
 
-        var t_prev2 = try fromI64(alloc, 1);
-        defer t_prev2.deinit(alloc);
-        var t_prev1 = try fromI64Slice(alloc, &.{ 0, 1 });
-        errdefer t_prev1.deinit(alloc);
+        const buf = try alloc.alloc(IntegerCoeff, n + 1);
+        @memset(buf, .zero);
+        errdefer freeIntSlice(alloc, buf);
 
-        var two = try RationalCoeff.initInt(alloc, 2);
-        defer two.deinit(alloc);
+        // Leading coeff c_n = 2^(n - 1).
+        var c = IntegerCoeff.one;
+        defer c.deinit(alloc);
+        try c.shiftLeft(alloc, &c, n - 1);
+        buf[n] = try c.clone(alloc);
 
-        for (2..n + 1) |_| {
-            var x_t1 = try t_prev1.shiftLeft(alloc, 1);
-            defer x_t1.deinit(alloc);
-            var term1 = try x_t1.scale(alloc, &two);
-            defer term1.deinit(alloc);
-            const cur = try term1.sub(alloc, &t_prev2);
-            t_prev2.deinit(alloc);
-            t_prev2 = t_prev1;
-            t_prev1 = cur;
+        var num_t = IntegerCoeff.zero;
+        defer num_t.deinit(alloc);
+        var den_t = IntegerCoeff.zero;
+        defer den_t.deinit(alloc);
+        const half = n / 2;
+        for (1..half + 1) |k| {
+            // c_{n - 2k} = -c_{n - 2k + 2} * (n - 2k + 2) * (n - 2k + 1) / (4 * k * (n - k))
+            const d_prev = n - 2 * k + 2;
+            try num_t.setU64(alloc, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
+            try c.mul(alloc, &c, &num_t);
+            try den_t.setU64(alloc, @as(u64, @intCast(4 * k)) * @as(u64, @intCast(n - k)));
+            c.divExact(alloc, &c, &den_t) catch unreachable;
+            try c.negate(alloc);
+            buf[n - 2 * k] = try c.clone(alloc);
         }
-        return t_prev1;
+        return .{ .num = .{ .coeffs = buf }, .den = .one };
     }
 
-    /// Chebyshev polynomial of the second kind `U_n(x)`.
+    /// Chebyshev polynomial of the second kind `U_n(x)` in O(n) via closed-form recurrence.
     pub fn chebyshevU(alloc: Allocator, n: usize) Allocator.Error!Rational {
         if (n == 0) return fromI64(alloc, 1);
         if (n == 1) return fromI64Slice(alloc, &.{ 0, 2 });
 
-        var u_prev2 = try fromI64(alloc, 1);
-        defer u_prev2.deinit(alloc);
-        var u_prev1 = try fromI64Slice(alloc, &.{ 0, 2 });
-        errdefer u_prev1.deinit(alloc);
+        const buf = try alloc.alloc(IntegerCoeff, n + 1);
+        @memset(buf, .zero);
+        errdefer freeIntSlice(alloc, buf);
 
-        var two = try RationalCoeff.initInt(alloc, 2);
-        defer two.deinit(alloc);
-        for (2..n + 1) |_| {
-            var x_u1 = try u_prev1.shiftLeft(alloc, 1);
-            defer x_u1.deinit(alloc);
-            var two_x_u1 = try x_u1.scale(alloc, &two);
-            defer two_x_u1.deinit(alloc);
-            const cur = try two_x_u1.sub(alloc, &u_prev2);
-            u_prev2.deinit(alloc);
-            u_prev2 = u_prev1;
-            u_prev1 = cur;
+        // Leading coeff c_n = 2^n.
+        var c = IntegerCoeff.one;
+        defer c.deinit(alloc);
+        try c.shiftLeft(alloc, &c, n);
+        buf[n] = try c.clone(alloc);
+
+        var num_t = IntegerCoeff.zero;
+        defer num_t.deinit(alloc);
+        var den_t = IntegerCoeff.zero;
+        defer den_t.deinit(alloc);
+        const half = n / 2;
+        for (1..half + 1) |k| {
+            // c_{n - 2k} = -c_{n - 2k + 2} * (n - 2k + 2) * (n - 2k + 1) / (4 * k * (n - k + 1))
+            const d_prev = n - 2 * k + 2;
+            try num_t.setU64(alloc, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
+            try c.mul(alloc, &c, &num_t);
+            try den_t.setU64(alloc, @as(u64, @intCast(4 * k)) * @as(u64, @intCast(n - k + 1)));
+            c.divExact(alloc, &c, &den_t) catch unreachable;
+            try c.negate(alloc);
+            buf[n - 2 * k] = try c.clone(alloc);
         }
-        return u_prev1;
+        return .{ .num = .{ .coeffs = buf }, .den = .one };
     }
 
-    /// Physicists' Hermite polynomial `H_n(x)`.
+    /// Physicists' Hermite polynomial `H_n(x)` in O(n) via closed-form recurrence.
     pub fn hermiteH(alloc: Allocator, n: usize) Allocator.Error!Rational {
         if (n == 0) return fromI64(alloc, 1);
         if (n == 1) return fromI64Slice(alloc, &.{ 0, 2 });
 
-        var h_prev2 = try fromI64(alloc, 1);
-        defer h_prev2.deinit(alloc);
-        var h_prev1 = try fromI64Slice(alloc, &.{ 0, 2 });
-        errdefer h_prev1.deinit(alloc);
+        const buf = try alloc.alloc(IntegerCoeff, n + 1);
+        @memset(buf, .zero);
+        errdefer freeIntSlice(alloc, buf);
 
-        var two = try RationalCoeff.initInt(alloc, 2);
-        defer two.deinit(alloc);
-        var c2 = RationalCoeff.zero;
-        defer c2.deinit(alloc);
+        // Leading coeff c_n = 2^n.
+        var c = IntegerCoeff.one;
+        defer c.deinit(alloc);
+        try c.shiftLeft(alloc, &c, n);
+        buf[n] = try c.clone(alloc);
 
-        for (2..n + 1) |k| {
-            try c2.setInt(alloc, 2 * (k - 1));
-            var x_h1 = try h_prev1.shiftLeft(alloc, 1);
-            defer x_h1.deinit(alloc);
-            var term1 = try x_h1.scale(alloc, &two);
-            defer term1.deinit(alloc);
-            var term2 = try h_prev2.scale(alloc, &c2);
-            defer term2.deinit(alloc);
-            const cur = try term1.sub(alloc, &term2);
-            h_prev2.deinit(alloc);
-            h_prev2 = h_prev1;
-            h_prev1 = cur;
+        var num_t = IntegerCoeff.zero;
+        defer num_t.deinit(alloc);
+        var den_t = IntegerCoeff.zero;
+        defer den_t.deinit(alloc);
+        const half = n / 2;
+        for (1..half + 1) |k| {
+            // c_{n - 2k} = -c_{n - 2k + 2} * (n - 2k + 2) * (n - 2k + 1) / (4 * k)
+            const d_prev = n - 2 * k + 2;
+            try num_t.setU64(alloc, @as(u64, @intCast(d_prev)) * @as(u64, @intCast(d_prev - 1)));
+            try c.mul(alloc, &c, &num_t);
+            try den_t.setU64(alloc, @intCast(4 * k));
+            c.divExact(alloc, &c, &den_t) catch unreachable;
+            try c.negate(alloc);
+            buf[n - 2 * k] = try c.clone(alloc);
         }
-        return h_prev1;
+        return .{ .num = .{ .coeffs = buf }, .den = .one };
     }
 
     /// Laguerre polynomial `L_n(x)`.

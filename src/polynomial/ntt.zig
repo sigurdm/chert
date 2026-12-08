@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Modulus = @import("../Modulus.zig").Modulus;
+const IntegerCoeff = @import("../Integer.zig").Integer;
 
 const has_fast_fma: bool = switch (builtin.cpu.arch) {
     .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma) and
@@ -1206,4 +1207,179 @@ pub fn mulModNtt(
     } else {
         try mulModNtt32(alloc, mod, dst, a, b, n, log_n);
     }
+}
+
+fn loadFoldedI64_49(comptime prime: NttPrime49, buf: []f64, src: []const i64, n: usize) void {
+    const p_f = prime.p_f;
+    const inv_p = prime.inv_p_f;
+    const first_len = @min(src.len, n);
+    for (0..first_len) |i| {
+        const v: f64 = @floatFromInt(src[i]);
+        // Inputs fit in |src[i]| <= 2^47 < P/2, so |v| < P/2 directly!
+        buf[i] = v;
+    }
+    if (first_len < n) {
+        @memset(buf[first_len..n], 0.0);
+    } else if (src.len > n) {
+        var pos: usize = n;
+        while (pos < src.len) : (pos += n) {
+            const chunk = @min(n, src.len - pos);
+            for (0..chunk) |k| {
+                const s = buf[k] + @as(f64, @floatFromInt(src[pos + k]));
+                buf[k] = @mulAdd(f64, -@round(s * inv_p), p_f, s);
+            }
+        }
+    }
+}
+
+fn convolveI64Prime49(
+    comptime prime: NttPrime49,
+    dst: []u64,
+    a: []const i64,
+    b: []const i64,
+    n: usize,
+    log_n: u5,
+    buf_a: []f64,
+    buf_b: []f64,
+    w_fwd: []f64,
+    wp_fwd: []f64,
+    w_inv: []f64,
+    wp_inv: []f64,
+    is_square: bool,
+) void {
+    buildPackedRoots49(prime, log_n, w_fwd, wp_fwd, w_inv, wp_inv);
+    loadFoldedI64_49(prime, buf_a, a, n);
+    forwardDif49(prime, buf_a[0..n], w_fwd, wp_fwd);
+
+    if (is_square) {
+        var i: usize = 0;
+        while (i < n) : (i += 4) {
+            const va: Vec4f64 = buf_a[i..][0..4].*;
+            buf_a[i..][0..4].* = prime.mulFmaPairVec(va, va);
+        }
+    } else {
+        loadFoldedI64_49(prime, buf_b, b, n);
+        forwardDif49(prime, buf_b[0..n], w_fwd, wp_fwd);
+        var i: usize = 0;
+        while (i < n) : (i += 4) {
+            const va: Vec4f64 = buf_a[i..][0..4].*;
+            const vb: Vec4f64 = buf_b[i..][0..4].*;
+            buf_a[i..][0..4].* = prime.mulFmaPairVec(va, vb);
+        }
+    }
+
+    inverseDit49(prime, buf_a[0..n], log_n, w_inv, wp_inv);
+    for (0..dst.len) |i| {
+        dst[i] = prime.fromCentered(buf_a[i]);
+    }
+}
+
+/// Fast exact signed integer polynomial multiplication via 1- or 2-prime 49-bit FMA SIMD NTT.
+/// Requires `has_fast_fma`, every `|a[i]|, |b[j]| < 2^47`, and `max_abs_bits <= 95`
+/// (i.e. `2 * max_abs < P0 * P1 ≈ 2^98`). Returns `false` if preconditions are not met.
+pub fn mulSignedI64Ntt(
+    alloc: Allocator,
+    dst: []IntegerCoeff,
+    a: []const i64,
+    b: []const i64,
+    max_abs_bits: usize,
+) Allocator.Error!bool {
+    if (!comptime has_fast_fma) return false;
+    const out_len = a.len + b.len - 1;
+    if (out_len < 64 or out_len > (@as(usize, 1) << 24) or max_abs_bits > 95) return false;
+
+    const is_square = (a.ptr == b.ptr and a.len == b.len);
+
+    var n: usize = 2;
+    var log_n: u5 = 1;
+    while (n < out_len) {
+        n <<= 1;
+        log_n += 1;
+    }
+
+    // Wrap-around trick: avoid doubling N when out_len barely exceeds n/2!
+    const n_lo = n >> 1;
+    const extra = out_len - n_lo;
+    const use_wrap = (n_lo >= 64 and extra <= @min(n_lo >> 4, 48));
+    const eff_bits = max_abs_bits + @as(usize, if (use_wrap) 1 else 0);
+    if (eff_bits > 95) return false;
+    const k_primes: u8 = if (eff_bits <= 47) 1 else 2;
+    const use_n = if (use_wrap) n_lo else n;
+    const use_log_n: u5 = if (use_wrap) log_n - 1 else log_n;
+    const res_len = if (use_wrap) n_lo else out_len;
+
+    const ntt_f64_len: usize = @as(usize, if (is_square) 1 else 2) * use_n + 4 * use_n;
+    const work_f64 = try alloc.alloc(f64, ntt_f64_len);
+    defer alloc.free(work_f64);
+
+    var off: usize = 0;
+    const buf_a = work_f64[off .. off + use_n];
+    off += use_n;
+    const buf_b = if (is_square) work_f64[0..0] else blk: {
+        const s = work_f64[off .. off + use_n];
+        off += use_n;
+        break :blk s;
+    };
+    const w_fwd = work_f64[off .. off + use_n];
+    off += use_n;
+    const wp_fwd = work_f64[off .. off + use_n];
+    off += use_n;
+    const w_inv = work_f64[off .. off + use_n];
+    off += use_n;
+    const wp_inv = work_f64[off .. off + use_n];
+
+    const res_buf = try alloc.alloc(u64, @as(usize, k_primes) * res_len);
+    defer alloc.free(res_buf);
+    const r0 = res_buf[0..res_len];
+    convolveI64Prime49(PRIMES49[0], r0, a, b, use_n, use_log_n, buf_a, buf_b, w_fwd, wp_fwd, w_inv, wp_inv, is_square);
+
+    if (k_primes == 1) {
+        const p0 = PRIMES49[0].p;
+        const half0 = p0 >> 1;
+        for (0..res_len) |i| {
+            const v = r0[i];
+            const signed: i64 = if (v > half0) -@as(i64, @intCast(p0 - v)) else @intCast(v);
+            try dst[i].setI64(alloc, signed);
+        }
+    } else {
+        const r1 = res_buf[res_len .. 2 * res_len];
+        convolveI64Prime49(PRIMES49[1], r1, a, b, use_n, use_log_n, buf_a, buf_b, w_fwd, wp_fwd, w_inv, wp_inv, is_square);
+
+        const p0 = PRIMES49[0].p;
+        const p1 = PRIMES49[1].p;
+        const mod1 = Modulus.init(p1) catch unreachable;
+        const inv01_p = mod1.initPrecon(CRT49.inv_prod[1]);
+        const half_prod: u128 = P49_PROD2 >> 1;
+
+        for (0..res_len) |i| {
+            const c0 = r0[i];
+            const c0_mod_p1 = if (c0 >= p1) c0 - p1 else c0;
+            const diff1 = if (r1[i] >= c0_mod_p1) r1[i] - c0_mod_p1 else r1[i] + p1 - c0_mod_p1;
+            const c1 = mod1.mulPrecon(diff1, inv01_p);
+            const x: u128 = @as(u128, c0) + @as(u128, c1) * @as(u128, p0);
+            if (x <= half_prod) {
+                try dst[i].setInt(alloc, x);
+            } else {
+                const mag: u128 = P49_PROD2 - x;
+                const neg_s: i128 = -@as(i128, @intCast(mag));
+                try dst[i].setInt(alloc, neg_s);
+            }
+        }
+    }
+
+    if (use_wrap) {
+        // Compute top `extra` terms exactly in i128 and subtract from wrapped dst[0..extra]!
+        for (0..extra) |k| {
+            const deg_k = n_lo + k;
+            const i_lo: usize = if (deg_k >= b.len) deg_k - b.len + 1 else 0;
+            const i_hi: usize = @min(deg_k + 1, a.len);
+            var acc: i128 = 0;
+            for (i_lo..i_hi) |i| {
+                acc += @as(i128, a[i]) * @as(i128, b[deg_k - i]);
+            }
+            try dst[deg_k].setInt(alloc, acc);
+            try dst[k].sub(alloc, &dst[k], &dst[deg_k]);
+        }
+    }
+    return true;
 }

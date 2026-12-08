@@ -130,6 +130,17 @@ pub const Integer = struct {
         self.* = fromHeapPtr(ptr);
     }
 
+    inline fn demoteIfSmall(self: *Integer, allocator: Allocator) void {
+        const ptr = self.heapPtr();
+        if (ptr.limbLength() <= 1) {
+            if (ptr.toInt(i63)) |small| {
+                ptr.deinit(allocator);
+                allocator.destroy(ptr);
+                self.* = fromSmallUnchecked(small);
+            } else |_| {}
+        }
+    }
+
     inline fn setSmallInPlace(self: *Integer, allocator: Allocator, v: i64) void {
         if (!self.isSmall()) {
             const ptr = self.heapPtr();
@@ -227,6 +238,10 @@ pub const Integer = struct {
             self.setSmallInPlace(allocator, src.smallVal());
             return;
         }
+        if (!self.isSmall()) {
+            try self.heapPtr().set(allocator, src.heapPtr());
+            return;
+        }
         var big_copy = try src.heapPtr().clone(allocator);
         defer big_copy.deinit(allocator);
         try self.assignOwnedBig(allocator, &big_copy);
@@ -237,6 +252,10 @@ pub const Integer = struct {
             self.setSmallInPlace(allocator, value);
             return;
         }
+        if (!self.isSmall()) {
+            try self.heapPtr().setInt(allocator, value);
+            return;
+        }
         var big = try lump.Int.initInt(allocator, value);
         defer big.deinit(allocator);
         try self.assignOwnedBig(allocator, &big);
@@ -245,6 +264,10 @@ pub const Integer = struct {
     pub fn setU64(self: *Integer, allocator: Allocator, value: u64) Allocator.Error!void {
         if (value <= @as(u64, @intCast(max_small))) {
             self.setSmallInPlace(allocator, @intCast(value));
+            return;
+        }
+        if (!self.isSmall()) {
+            try self.heapPtr().setInt(allocator, value);
             return;
         }
         var big = try lump.Int.initInt(allocator, value);
@@ -492,7 +515,7 @@ pub const Integer = struct {
         return self.set(allocator, a);
     }
 
-    /// `self = a + b` (aliasing-safe).
+    /// `self = a + b` (aliasing-safe, reuses heap buffer in-place when `!self.isSmall()`).
     pub fn add(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
         if (a.isSmall() and b.isSmall()) {
             const sum = @addWithOverflow(@as(i64, @bitCast(a.raw)), @as(i64, @bitCast(b.raw)));
@@ -500,7 +523,6 @@ pub const Integer = struct {
                 self.setSmallInPlace(allocator, sum[0] >> 1);
                 return;
             }
-            // Overflowed i63, fits in i64: compute exact sum in i64.
             const exact: i64 = a.smallVal() + b.smallVal();
             try self.setI64(allocator, exact);
             return;
@@ -509,13 +531,18 @@ pub const Integer = struct {
         var s2: [1]lump.Limb = undefined;
         const ba = a.asBig(&s1);
         const bb = b.asBig(&s2);
+        if (!self.isSmall()) {
+            try self.heapPtr().add(allocator, ba.asInt(), bb.asInt());
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
         try tmp.add(allocator, ba.asInt(), bb.asInt());
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self = a - b` (aliasing-safe).
+    /// `self = a - b` (aliasing-safe, reuses heap buffer in-place when `!self.isSmall()`).
     pub fn sub(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
         if (a.isSmall() and b.isSmall()) {
             const diff = @subWithOverflow(@as(i64, @bitCast(a.raw)), @as(i64, @bitCast(b.raw)));
@@ -531,13 +558,18 @@ pub const Integer = struct {
         var s2: [1]lump.Limb = undefined;
         const ba = a.asBig(&s1);
         const bb = b.asBig(&s2);
+        if (!self.isSmall()) {
+            try self.heapPtr().sub(allocator, ba.asInt(), bb.asInt());
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
         try tmp.sub(allocator, ba.asInt(), bb.asInt());
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self = a * b` (aliasing-safe).
+    /// `self = a * b` (aliasing-safe, reuses heap buffer in-place when `!self.isSmall()`).
     pub fn mul(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
         if (a.isSmall() and b.isSmall()) {
             const prod: i128 = @as(i128, a.smallVal()) * @as(i128, b.smallVal());
@@ -548,18 +580,55 @@ pub const Integer = struct {
             try self.setInt(allocator, prod);
             return;
         }
-        var s1: [1]lump.Limb = undefined;
-        var s2: [1]lump.Limb = undefined;
-        const ba = a.asBig(&s1);
-        const bb = b.asBig(&s2);
+        if (b.isSmall()) {
+            const bv = b.smallVal();
+            if (bv == 0) {
+                self.setSmallInPlace(allocator, 0);
+                return;
+            }
+            if (!self.isSmall()) {
+                try self.heapPtr().mulI64(allocator, a.heapPtr(), bv);
+                self.demoteIfSmall(allocator);
+                return;
+            }
+            var tmp = lump.Int.zero;
+            defer tmp.deinit(allocator);
+            try tmp.mulI64(allocator, a.heapPtr(), bv);
+            try self.assignOwnedBig(allocator, &tmp);
+            return;
+        }
+        if (a.isSmall()) {
+            const av = a.smallVal();
+            if (av == 0) {
+                self.setSmallInPlace(allocator, 0);
+                return;
+            }
+            if (!self.isSmall()) {
+                try self.heapPtr().mulI64(allocator, b.heapPtr(), av);
+                self.demoteIfSmall(allocator);
+                return;
+            }
+            var tmp = lump.Int.zero;
+            defer tmp.deinit(allocator);
+            try tmp.mulI64(allocator, b.heapPtr(), av);
+            try self.assignOwnedBig(allocator, &tmp);
+            return;
+        }
+        if (!self.isSmall()) {
+            try self.heapPtr().mul(allocator, a.heapPtr(), b.heapPtr());
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
-        try tmp.mul(allocator, ba.asInt(), bb.asInt());
+        try tmp.mul(allocator, a.heapPtr(), b.heapPtr());
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self += a * b` (aliasing-safe).
+    /// `self += a * b` (aliasing-safe, zero-allocation in-place when `!self.isSmall()`).
     pub fn addMul(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
+        if (a.isZero() or b.isZero()) return;
+        if (self.isZero()) return self.mul(allocator, a, b);
         if (self.isSmall() and a.isSmall() and b.isSmall()) {
             const acc: i128 = @as(i128, self.smallVal()) + @as(i128, a.smallVal()) * @as(i128, b.smallVal());
             if (acc >= min_small and acc <= max_small) {
@@ -569,14 +638,56 @@ pub const Integer = struct {
             try self.setInt(allocator, acc);
             return;
         }
-        var prod = Integer.zero;
-        defer prod.deinit(allocator);
-        try prod.mul(allocator, a, b);
-        try self.add(allocator, self, &prod);
+        if (!self.isSmall()) {
+            if (b.isSmall()) {
+                var s1: [1]lump.Limb = undefined;
+                const ba = a.asBig(&s1);
+                const bv = b.smallVal();
+                if (bv > 0) {
+                    try self.heapPtr().addMulU64(allocator, ba.asInt(), @intCast(bv));
+                } else {
+                    try self.heapPtr().subMulU64(allocator, ba.asInt(), @abs(bv));
+                }
+            } else if (a.isSmall()) {
+                const av = a.smallVal();
+                if (av > 0) {
+                    try self.heapPtr().addMulU64(allocator, b.heapPtr(), @intCast(av));
+                } else {
+                    try self.heapPtr().subMulU64(allocator, b.heapPtr(), @abs(av));
+                }
+            } else {
+                try self.heapPtr().addMul(allocator, a.heapPtr(), b.heapPtr());
+            }
+            self.demoteIfSmall(allocator);
+            return;
+        }
+        // self is small non-zero, at least one of a, b is big
+        var tmp = lump.Int.zero;
+        defer tmp.deinit(allocator);
+        try tmp.setInt(allocator, self.smallVal());
+        if (b.isSmall()) {
+            const bv = b.smallVal();
+            if (bv > 0) {
+                try tmp.addMulU64(allocator, a.heapPtr(), @intCast(bv));
+            } else {
+                try tmp.subMulU64(allocator, a.heapPtr(), @abs(bv));
+            }
+        } else if (a.isSmall()) {
+            const av = a.smallVal();
+            if (av > 0) {
+                try tmp.addMulU64(allocator, b.heapPtr(), @intCast(av));
+            } else {
+                try tmp.subMulU64(allocator, b.heapPtr(), @abs(av));
+            }
+        } else {
+            try tmp.addMul(allocator, a.heapPtr(), b.heapPtr());
+        }
+        try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self -= a * b` (aliasing-safe).
+    /// `self -= a * b` (aliasing-safe, zero-allocation in-place when `!self.isSmall()`).
     pub fn subMul(self: *Integer, allocator: Allocator, a: *const Integer, b: *const Integer) Allocator.Error!void {
+        if (a.isZero() or b.isZero()) return;
         if (self.isSmall() and a.isSmall() and b.isSmall()) {
             const acc: i128 = @as(i128, self.smallVal()) - @as(i128, a.smallVal()) * @as(i128, b.smallVal());
             if (acc >= min_small and acc <= max_small) {
@@ -586,13 +697,54 @@ pub const Integer = struct {
             try self.setInt(allocator, acc);
             return;
         }
-        var prod = Integer.zero;
-        defer prod.deinit(allocator);
-        try prod.mul(allocator, a, b);
-        try self.sub(allocator, self, &prod);
+        if (!self.isSmall()) {
+            if (b.isSmall()) {
+                var s1: [1]lump.Limb = undefined;
+                const ba = a.asBig(&s1);
+                const bv = b.smallVal();
+                if (bv > 0) {
+                    try self.heapPtr().subMulU64(allocator, ba.asInt(), @intCast(bv));
+                } else {
+                    try self.heapPtr().addMulU64(allocator, ba.asInt(), @abs(bv));
+                }
+            } else if (a.isSmall()) {
+                const av = a.smallVal();
+                if (av > 0) {
+                    try self.heapPtr().subMulU64(allocator, b.heapPtr(), @intCast(av));
+                } else {
+                    try self.heapPtr().addMulU64(allocator, b.heapPtr(), @abs(av));
+                }
+            } else {
+                try self.heapPtr().subMul(allocator, a.heapPtr(), b.heapPtr());
+            }
+            self.demoteIfSmall(allocator);
+            return;
+        }
+        // self is small, at least one of a, b is big
+        var tmp = lump.Int.zero;
+        defer tmp.deinit(allocator);
+        try tmp.setInt(allocator, self.smallVal());
+        if (b.isSmall()) {
+            const bv = b.smallVal();
+            if (bv > 0) {
+                try tmp.subMulU64(allocator, a.heapPtr(), @intCast(bv));
+            } else {
+                try tmp.addMulU64(allocator, a.heapPtr(), @abs(bv));
+            }
+        } else if (a.isSmall()) {
+            const av = a.smallVal();
+            if (av > 0) {
+                try tmp.subMulU64(allocator, b.heapPtr(), @intCast(av));
+            } else {
+                try tmp.addMulU64(allocator, b.heapPtr(), @abs(av));
+            }
+        } else {
+            try tmp.subMul(allocator, a.heapPtr(), b.heapPtr());
+        }
+        try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self = a << bits` (aliasing-safe).
+    /// `self = a << bits` (aliasing-safe, in-place when `!self.isSmall()`).
     pub fn shiftLeft(self: *Integer, allocator: Allocator, a: *const Integer, bits: usize) Allocator.Error!void {
         if (a.isZero() or bits == 0) return self.set(allocator, a);
         if (a.isSmall() and bits < 63) {
@@ -604,13 +756,18 @@ pub const Integer = struct {
         }
         var s1: [1]lump.Limb = undefined;
         const ba = a.asBig(&s1);
+        if (!self.isSmall()) {
+            try self.heapPtr().shiftLeft(allocator, ba.asInt(), bits);
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
         try tmp.shiftLeft(allocator, ba.asInt(), bits);
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self = trunc(a / 2^bits)` (aliasing-safe).
+    /// `self = trunc(a / 2^bits)` (aliasing-safe, in-place when `!self.isSmall()`).
     pub fn shiftRightTrunc(self: *Integer, allocator: Allocator, a: *const Integer, bits: usize) Allocator.Error!void {
         if (a.isZero() or bits == 0) return self.set(allocator, a);
         if (a.isSmall()) {
@@ -624,15 +781,18 @@ pub const Integer = struct {
             self.setSmallInPlace(allocator, res);
             return;
         }
-        var s1: [1]lump.Limb = undefined;
-        const ba = a.asBig(&s1);
+        if (!self.isSmall()) {
+            try self.heapPtr().shiftRightTruncating(allocator, a.heapPtr(), bits);
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
-        try tmp.shiftRightTruncating(allocator, ba.asInt(), bits);
+        try tmp.shiftRightTruncating(allocator, a.heapPtr(), bits);
         try self.assignOwnedBig(allocator, &tmp);
     }
 
-    /// `self = floor(a / 2^bits)` (aliasing-safe).
+    /// `self = floor(a / 2^bits)` (aliasing-safe, in-place when `!self.isSmall()`).
     pub fn shiftRightFloor(self: *Integer, allocator: Allocator, a: *const Integer, bits: usize) Allocator.Error!void {
         if (a.isZero() or bits == 0) return self.set(allocator, a);
         if (a.isSmall()) {
@@ -644,11 +804,14 @@ pub const Integer = struct {
             self.setSmallInPlace(allocator, res);
             return;
         }
-        var s1: [1]lump.Limb = undefined;
-        const ba = a.asBig(&s1);
+        if (!self.isSmall()) {
+            try self.heapPtr().shiftRightFloor(allocator, a.heapPtr(), bits);
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
-        try tmp.shiftRightFloor(allocator, ba.asInt(), bits);
+        try tmp.shiftRightFloor(allocator, a.heapPtr(), bits);
         try self.assignOwnedBig(allocator, &tmp);
     }
 
@@ -837,10 +1000,31 @@ pub const Integer = struct {
             try self.setI64(allocator, @divTrunc(n.smallVal(), d.smallVal()));
             return;
         }
+        if (d.isSmall() and !n.isSmall()) {
+            const dv = d.smallVal();
+            const d_mag: u64 = @abs(dv);
+            if (!self.isSmall()) {
+                try self.heapPtr().divExactU64(allocator, n.heapPtr(), d_mag);
+                if (dv < 0) self.heapPtr().negate();
+                self.demoteIfSmall(allocator);
+                return;
+            }
+            var tmp = lump.Int.zero;
+            defer tmp.deinit(allocator);
+            try tmp.divExactU64(allocator, n.heapPtr(), d_mag);
+            if (dv < 0) tmp.negate();
+            try self.assignOwnedBig(allocator, &tmp);
+            return;
+        }
         var sn: [1]lump.Limb = undefined;
         var sd: [1]lump.Limb = undefined;
         const bn = n.asBig(&sn);
         const bd = d.asBig(&sd);
+        if (!self.isSmall()) {
+            try self.heapPtr().divExact(allocator, bn.asInt(), bd.asInt());
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
         try tmp.divExact(allocator, bn.asInt(), bd.asInt());
@@ -910,13 +1094,28 @@ pub const Integer = struct {
             try self.setU64(allocator, g);
             return;
         }
-        var s1: [1]lump.Limb = undefined;
-        var s2: [1]lump.Limb = undefined;
-        const ba = a.asBig(&s1);
-        const bb = b.asBig(&s2);
+        if (b.isSmall()) {
+            const bv = @abs(b.smallVal());
+            if (bv == 0) return self.abs(allocator, a);
+            const g = try lump.Int.gcdU64(null, allocator, a.heapPtr(), bv);
+            try self.setU64(allocator, g);
+            return;
+        }
+        if (a.isSmall()) {
+            const av = @abs(a.smallVal());
+            if (av == 0) return self.abs(allocator, b);
+            const g = try lump.Int.gcdU64(null, allocator, b.heapPtr(), av);
+            try self.setU64(allocator, g);
+            return;
+        }
+        if (!self.isSmall()) {
+            try self.heapPtr().gcd(allocator, a.heapPtr(), b.heapPtr());
+            self.demoteIfSmall(allocator);
+            return;
+        }
         var tmp = lump.Int.zero;
         defer tmp.deinit(allocator);
-        try tmp.gcd(allocator, ba.asInt(), bb.asInt());
+        try tmp.gcd(allocator, a.heapPtr(), b.heapPtr());
         try self.assignOwnedBig(allocator, &tmp);
     }
 
