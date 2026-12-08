@@ -1,0 +1,22 @@
+.{
+    .name = .chert,
+    .version = "0.1.0",
+    .fingerprint = 0xe25f82f6a353431a,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lump = .{
+            .path = "../lump",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "doc",
+        "README.md",
+        "CLEANROOM.md",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+    },
+}
