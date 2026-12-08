@@ -191,6 +191,7 @@ pub fn build(b: *std.Build) void {
         diff_step.dependOn(&run_diff.step);
 
         // Black-box benchmark suite against FLINT
+        const bench_filter = b.option([]const u8, "bench-filter", "Only run benchmarks whose name contains this substring");
         const chert_bench = b.addExecutable(.{
             .name = "chert-bench",
             .root_module = b.createModule(.{
@@ -215,6 +216,9 @@ pub fn build(b: *std.Build) void {
         const run_bench = b.addRunArtifact(bench_runner);
         run_bench.addPrefixedArtifactArg("--chert-bench=", chert_bench);
         run_bench.addPrefixedFileArg("--flint-bench-src=", b.path("bench/flint_bench.c"));
+        if (bench_filter) |flt| {
+            run_bench.addArg(b.fmt("--filter={s}", .{flt}));
+        }
         const bench_step = b.step("bench", "Run black-box benchmarks comparing chert vs. reference FLINT");
         bench_step.dependOn(&run_bench.step);
     } else {
