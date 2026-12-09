@@ -508,9 +508,10 @@ pub const Rational = struct {
         a_int: *const MatInt,
         b_int: *const MatInt,
     ) Allocator.Error!?Rational {
+        if (a_int.rows != a_int.cols or b_int.rows != a_int.rows) return null;
         const n = a_int.rows;
         const k = b_int.cols;
-        if (k == 0) return try initZero(alloc, n, 0);
+        if (n == 0 or k == 0) return try initZero(alloc, n, k);
 
         // Find a precomputed 60-bit prime p such that A_int mod p is invertible.
         var p_iter = primes.CrtPrimeIter{};
@@ -959,7 +960,7 @@ pub const Rational = struct {
         const k = rhs.num.cols;
 
         // Fast path: when both denominators are 1, avoid copying and per-row GCD scans before Dixon!
-        if (self.den.isOne() and rhs.den.isOne() and m == n and n >= 4) {
+        if (self.den.isOne() and rhs.den.isOne() and m == n and n >= 4 and k > 0) {
             if (try trySolveDixon(alloc, &self.num, &rhs.num)) |sol_mat| {
                 return .{ .unique = sol_mat };
             }
@@ -1012,7 +1013,7 @@ pub const Rational = struct {
         }
 
         // Fast path for square nonsingular systems (n >= 4): Dixon p-adic lifting + exact verification.
-        if (m == n and n >= 4) {
+        if (m == n and n >= 4 and k > 0) {
             if (try trySolveDixon(alloc, &a_int, &b_int)) |sol_mat| {
                 return .{ .unique = sol_mat };
             }
