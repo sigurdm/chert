@@ -616,8 +616,14 @@ pub const Rational = struct {
             } else {
                 // Divide out g = gcd(lead, lc_b); scale everything by mult = lc_b / g only if needed!
                 try g_tmp.gcd(alloc, lead, lc_b);
-                mult.divExact(alloc, lc_b, &g_tmp) catch unreachable;
-                lead_red.divExact(alloc, lead, &g_tmp) catch unreachable;
+                mult.divExact(alloc, lc_b, &g_tmp) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
+                lead_red.divExact(alloc, lead, &g_tmp) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
                 if (mult.isNegative()) {
                     try mult.negate(alloc);
                     try lead_red.negate(alloc);
@@ -871,7 +877,10 @@ pub const Rational = struct {
             defer lc.deinit(alloc);
             var lc_inv = RationalCoeff.zero;
             defer lc_inv.deinit(alloc);
-            lc_inv.inv(alloc, &lc) catch unreachable;
+            lc_inv.inv(alloc, &lc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => unreachable,
+            };
             var g = try self.scale(alloc, &lc_inv);
             errdefer g.deinit(alloc);
             const s = try fromConstant(alloc, &lc_inv);
@@ -882,7 +891,10 @@ pub const Rational = struct {
             defer lc.deinit(alloc);
             var lc_inv = RationalCoeff.zero;
             defer lc_inv.deinit(alloc);
-            lc_inv.inv(alloc, &lc) catch unreachable;
+            lc_inv.inv(alloc, &lc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => unreachable,
+            };
             var g = try other.scale(alloc, &lc_inv);
             errdefer g.deinit(alloc);
             const t = try fromConstant(alloc, &lc_inv);
@@ -893,9 +905,15 @@ pub const Rational = struct {
         if (self.num.coeffs.len >= 5 and other.num.coeffs.len >= 5) {
             var g_int = try self.num.gcd(alloc, &other.num);
             defer g_int.deinit(alloc);
-            var a0 = self.num.divExact(alloc, &g_int) catch unreachable;
+            var a0 = self.num.divExact(alloc, &g_int) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero, error.NonExactDivision => unreachable,
+            };
             defer a0.deinit(alloc);
-            var b0 = other.num.divExact(alloc, &g_int) catch unreachable;
+            var b0 = other.num.divExact(alloc, &g_int) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero, error.NonExactDivision => unreachable,
+            };
             defer b0.deinit(alloc);
 
             if (a0.coeffs.len > 1 and b0.coeffs.len > 1) {
@@ -1167,7 +1185,10 @@ pub const Rational = struct {
         for (0..n) |i| {
             if (self.num.coeffs[i].isZero()) continue;
             try idx_int.setU64(alloc, @intCast(i + 1));
-            mult.divExact(alloc, &lcm_val, &idx_int) catch unreachable;
+            mult.divExact(alloc, &lcm_val, &idx_int) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.DivisionByZero => unreachable,
+            };
             try buf.?[i + 1].mul(alloc, &self.num.coeffs[i], &mult);
         }
 
@@ -1485,7 +1506,10 @@ pub const Rational = struct {
             idx -= 1;
             if (!b[idx].isZero()) {
                 try k_int.setU64(alloc, @intCast(idx));
-                mult.divExact(alloc, &lcm_val, &k_int) catch unreachable;
+                mult.divExact(alloc, &lcm_val, &k_int) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DivisionByZero => unreachable,
+                };
                 if (!d_scale.isOne()) try mult.mul(alloc, &mult, &d_scale);
                 try num_buf.?[idx].mul(alloc, &b[idx], &mult);
             }

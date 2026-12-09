@@ -1263,6 +1263,7 @@ pub const Integer = struct {
             return;
         }
         if (!self.isSmall()) {
+            errdefer self.demoteIfSmall(allocator);
             try self.heapPtr().gcd(allocator, a.heapPtr(), b.heapPtr());
             self.demoteIfSmall(allocator);
             return;

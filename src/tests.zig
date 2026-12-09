@@ -595,3 +595,25 @@ test "Integer.shiftLeft and divExact self-aliasing with heap operands" {
         try std.testing.expect(n.eql(&q_exp));
     }
 }
+
+fn oomWorkloadIntegerGcdCanonical(alloc: std.mem.Allocator, a: *const Integer, b: *const Integer) !void {
+    var out = try Integer.initU64(alloc, @as(u64, 1) << 63);
+    defer {
+        if (!out.isSmall()) {
+            if (out.toInt(i63)) |_| @panic("non-canonical heap Integer after gcd OOM") else |_| {}
+        }
+        out.deinit(alloc);
+    }
+    try out.gcd(alloc, a, b);
+}
+
+test "Integer.gcd keeps canonical inline representation on OOM" {
+    const alloc = std.testing.allocator;
+    var a = try Integer.initU64(alloc, 3);
+    defer a.deinit(alloc);
+    try a.shiftLeft(alloc, &a, 128);
+    var b = try Integer.initU64(alloc, 5);
+    defer b.deinit(alloc);
+    try b.shiftLeft(alloc, &b, 128);
+    try std.testing.checkAllAllocationFailures(alloc, oomWorkloadIntegerGcdCanonical, .{ &a, &b });
+}
